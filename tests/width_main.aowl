@@ -1,0 +1,4 @@
+## Prints what tui sees of the terminal; tests/run.sh runs it inside a pseudo-terminal.
+import std/syncio
+import tui
+stdout.write "ioctl " & $ioctlWidth() & " tty " & (if isTty(1): "yes" else: "no") & " width " & $terminalWidth() & "\n"

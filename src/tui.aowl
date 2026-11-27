@@ -1,0 +1,431 @@
+## tui — small helpers for laying out text in a terminal.
+##
+## * `displayWidth`: how many columns a string takes. ANSI escape sequences take none,
+##   wide characters (CJK, most emoji) take two, combining marks take none.
+## * `wrap`: word wrap to a width, ANSI-aware: a style that is open at a break is closed at
+##   the end of the line and opened again at the start of the next one.
+## * `box`: text in a box with rounded corners (╭ ╮ ╰ ╯ ─ │), an optional title in the top
+##   edge, padding, a style for the border, never wider than the terminal; `+ - |` when the
+##   terminal is not UTF-8.
+## * `terminalWidth`, `isTty`, `utf8Terminal`: what the terminal is.
+## * `withHint`: a short dim hint (`⟶ :help`) at the right of a line, or on a line of its
+##   own when it does not fit.
+##
+## Styles are passed in as escape strings (`sgr(2)` is dim); pass "" for no style. The
+## library never decides on its own whether colour is wanted.
+
+import std/[strutils, envvars]
+
+# ---------------------------------------------------------------- escapes and characters
+
+const Esc = '\e'
+
+proc sgr*(code: int): string =
+  ## the escape that sets one SGR attribute: sgr(2) dim, sgr(1) bold, sgr(36) cyan
+  result = "\e["
+  result.add $code
+  result.add 'm'
+
+const Reset* = "\e[0m"
+
+proc escLen*(s: string; i: int): int =
+  ## the length of the escape sequence that starts at s[i], 0 when none starts there
+  if i >= s.len or s[i] != Esc: return 0
+  if i + 1 >= s.len: return 1
+  let c = s[i + 1]
+  if c == '[':
+    # CSI: parameters and intermediates, then a final byte in @..~
+    var j = i + 2
+    while j < s.len and not (ord(s[j]) >= 0x40 and ord(s[j]) <= 0x7E): inc j
+    if j < s.len: return j - i + 1
+    return s.len - i
+  if c == ']':
+    # OSC: up to BEL or ESC \
+    var j = i + 2
+    while j < s.len:
+      if s[j] == '\a': return j - i + 1
+      if s[j] == Esc and j + 1 < s.len and s[j + 1] == '\\': return j - i + 2
+      inc j
+    return s.len - i
+  return 2
+
+proc runeAt*(s: string; i: int; size: var int): int =
+  ## the code point that starts at s[i] (UTF-8), its byte length in `size`;
+  ## a malformed byte is taken as itself, one byte long
+  let b = ord(s[i])
+  size = 1
+  if b < 0x80: return b
+  var n = 0
+  var cp = 0
+  if (b and 0xE0) == 0xC0:
+    n = 1
+    cp = b and 0x1F
+  elif (b and 0xF0) == 0xE0:
+    n = 2
+    cp = b and 0x0F
+  elif (b and 0xF8) == 0xF0:
+    n = 3
+    cp = b and 0x07
+  else: return b
+  if i + n > s.len - 1: return b
+  for k in 1 .. n:
+    let c = ord(s[i + k])
+    if (c and 0xC0) != 0x80: return b
+    cp = (cp shl 6) or (c and 0x3F)
+  size = n + 1
+  return cp
+
+const zeroRanges = [
+  0x0300, 0x036F, 0x0483, 0x0489, 0x0591, 0x05BD, 0x05BF, 0x05BF, 0x05C1, 0x05C2,
+  0x05C4, 0x05C5, 0x05C7, 0x05C7, 0x0610, 0x061A, 0x064B, 0x065F, 0x0670, 0x0670,
+  0x06D6, 0x06DC, 0x06DF, 0x06E4, 0x06E7, 0x06E8, 0x06EA, 0x06ED, 0x0711, 0x0711,
+  0x0730, 0x074A, 0x0900, 0x0902, 0x093A, 0x093A, 0x093C, 0x093C, 0x0941, 0x0948,
+  0x094D, 0x094D, 0x0951, 0x0957, 0x0E31, 0x0E31, 0x0E34, 0x0E3A, 0x0E47, 0x0E4E,
+  0x1160, 0x11FF, 0x1AB0, 0x1AFF, 0x1DC0, 0x1DFF, 0x200B, 0x200F, 0x2028, 0x202E,
+  0x2060, 0x2064, 0x20D0, 0x20FF, 0x302A, 0x302D, 0x3099, 0x309A, 0xFE00, 0xFE0F,
+  0xFE20, 0xFE2F, 0xFEFF, 0xFEFF, 0x1F3FB, 0x1F3FF, 0xE0000, 0xE0FFF]
+
+const wideRanges = [
+  0x1100, 0x115F, 0x231A, 0x231B, 0x2329, 0x232A, 0x23E9, 0x23EC, 0x23F0, 0x23F0,
+  0x23F3, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615, 0x2648, 0x2653, 0x267F, 0x267F,
+  0x2693, 0x2693, 0x26A1, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4, 0x26C5,
+  0x26CE, 0x26CE, 0x26D4, 0x26D4, 0x26EA, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26F5,
+  0x26FA, 0x26FA, 0x26FD, 0x26FD, 0x2705, 0x2705, 0x270A, 0x270B, 0x2728, 0x2728,
+  0x274C, 0x274C, 0x274E, 0x274E, 0x2753, 0x2755, 0x2757, 0x2757, 0x2795, 0x2797,
+  0x27B0, 0x27B0, 0x27BF, 0x27BF, 0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55,
+  0x2E80, 0x303E, 0x3041, 0x33FF, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xA000, 0xA4CF,
+  0xA960, 0xA97F, 0xAC00, 0xD7A3, 0xF900, 0xFAFF, 0xFE10, 0xFE19, 0xFE30, 0xFE6F,
+  0xFF00, 0xFF60, 0xFFE0, 0xFFE6, 0x16FE0, 0x16FE4, 0x17000, 0x18AFF, 0x1B000, 0x1B2FF,
+  0x1F004, 0x1F004, 0x1F0CF, 0x1F0CF, 0x1F18E, 0x1F18E, 0x1F191, 0x1F19A, 0x1F200, 0x1F251,
+  0x1F300, 0x1F64F, 0x1F680, 0x1F6FF, 0x1F7E0, 0x1F7EB, 0x1F90C, 0x1F9FF, 0x1FA70, 0x1FAFF,
+  0x20000, 0x2FFFD, 0x30000, 0x3FFFD]
+
+proc inRanges(cp: int; rs: openArray[int]): bool =
+  var k = 0
+  while k + 1 < rs.len:
+    if cp < rs[k]: return false
+    if cp <= rs[k + 1]: return true
+    k += 2
+  return false
+
+proc runeWidth*(cp: int): int =
+  ## columns one code point takes: 0 (controls, combining marks, zero-width), 1 or 2
+  if cp == 0: return 0
+  if cp < 32 or (cp >= 0x7F and cp < 0xA0): return 0
+  if cp < 0x300: return 1
+  if inRanges(cp, zeroRanges): return 0
+  if inRanges(cp, wideRanges): return 2
+  return 1
+
+proc displayWidth*(s: string): int =
+  ## the columns `s` takes on a terminal (escapes 0, wide 2, combining 0)
+  result = 0
+  var i = 0
+  while i < s.len:
+    let e = escLen(s, i)
+    if e > 0:
+      i += e
+      continue
+    var n = 1
+    let cp = runeAt(s, i, n)
+    result += runeWidth(cp)
+    i += n
+
+proc stripAnsi*(s: string): string =
+  ## `s` without its escape sequences
+  result = ""
+  var i = 0
+  while i < s.len:
+    let e = escLen(s, i)
+    if e > 0:
+      i += e
+      continue
+    result.add s[i]
+    inc i
+
+proc padRight*(s: string; width: int): string =
+  ## `s` with spaces after it up to `width` columns (as it is when already wider)
+  result = s
+  var w = displayWidth(s)
+  while w < width:
+    result.add ' '
+    inc w
+
+proc padLeft*(s: string; width: int): string =
+  result = ""
+  var w = displayWidth(s)
+  while w < width:
+    result.add ' '
+    inc w
+  result.add s
+
+proc hasEsc(s: string): bool = s.find(Esc) >= 0
+
+proc truncate*(s: string; width: int; ellipsis: string = "…"): string =
+  ## `s` cut to at most `width` columns, ending in `ellipsis` when cut (escapes kept, a
+  ## reset added when any was cut short)
+  if displayWidth(s) <= width: return s
+  let ew = displayWidth(ellipsis)
+  result = ""
+  var w = 0
+  var i = 0
+  while i < s.len:
+    let e = escLen(s, i)
+    if e > 0:
+      result.add s.substr(i, i + e - 1)
+      i += e
+      continue
+    var n = 1
+    let cp = runeAt(s, i, n)
+    let cw = runeWidth(cp)
+    if w + cw > width - ew: break
+    result.add s.substr(i, i + n - 1)
+    w += cw
+    i += n
+  if w + ew <= width: result.add ellipsis
+  if hasEsc(s): result.add Reset
+
+# ---------------------------------------------------------------- wrapping
+
+proc noteEsc(active: var seq[string]; e: string) =
+  ## keep the SGR sequences open since the last reset
+  if e.len >= 3 and e[e.len - 1] == 'm' and e[1] == '[':
+    let body = e.substr(2, e.len - 2)
+    if body == "" or body == "0": active = @[]
+    else: active.add e
+
+proc joinAll(xs: seq[string]): string =
+  result = ""
+  for x in xs: result.add x
+
+proc closeLine(acc: var seq[string]; cur: var string; active: seq[string]) =
+  if active.len > 0: cur.add Reset
+  acc.add cur
+
+proc wrapOne(s: string; width: int; acc: var seq[string]; active: var seq[string]) =
+  ## one paragraph (no newline in it)
+  var cur = joinAll(active)
+  var curW = 0
+  var pendSp = 0               # spaces seen since the last word, not yet written
+  var i = 0
+  var closed = 0
+  while i < s.len:
+    if s[i] == ' ':
+      inc pendSp
+      inc i
+      continue
+    # a word: a run of non-space bytes, escapes included
+    var j = i
+    var ww = 0
+    while j < s.len and s[j] != ' ':
+      let e = escLen(s, j)
+      if e > 0:
+        j += e
+        continue
+      var n = 1
+      let cp = runeAt(s, j, n)
+      ww += runeWidth(cp)
+      j += n
+    let word = s.substr(i, j - 1)
+    if curW > 0 and curW + pendSp + ww > width:
+      closeLine(acc, cur, active)
+      inc closed
+      cur = joinAll(active)
+      curW = 0
+      pendSp = 0
+    if curW == 0 and ww > width:
+      # longer than a line: cut it by characters
+      var k = 0
+      while k < word.len:
+        let e = escLen(word, k)
+        if e > 0:
+          let es = word.substr(k, k + e - 1)
+          cur.add es
+          noteEsc(active, es)
+          k += e
+          continue
+        var n = 1
+        let cp = runeAt(word, k, n)
+        let cw = runeWidth(cp)
+        if curW + cw > width and curW > 0:
+          closeLine(acc, cur, active)
+          inc closed
+          cur = joinAll(active)
+          curW = 0
+        cur.add word.substr(k, k + n - 1)
+        curW += cw
+        k += n
+      pendSp = 0
+      i = j
+      continue
+    if curW > 0:
+      for q in 0 ..< pendSp: cur.add ' '
+      curW += pendSp
+    elif pendSp > 0 and closed == 0:
+      # leading spaces of the very first line are kept (an indent)
+      for q in 0 ..< min(pendSp, width - ww): cur.add ' '
+      curW += min(pendSp, width - ww)
+    pendSp = 0
+    var k = 0
+    while k < word.len:
+      let e = escLen(word, k)
+      if e > 0:
+        noteEsc(active, word.substr(k, k + e - 1))
+        k += e
+      else: inc k
+    cur.add word
+    curW += ww
+    i = j
+  if active.len > 0 and hasEsc(cur): cur.add Reset
+  acc.add cur
+
+proc wrap*(s: string; width: int): seq[string] =
+  ## `s` broken at spaces into lines of at most `width` columns (a word longer than a line
+  ## is cut); "\n" always breaks; open styles are carried over the breaks
+  result = @[]
+  let w = max(1, width)
+  var active: seq[string] = @[]
+  for para in s.split('\n'):
+    wrapOne(para, w, result, active)
+
+# ---------------------------------------------------------------- the terminal
+
+proc c_isatty(fd: int32): int32 {.importc: "isatty", header: "<unistd.h>".}
+
+type
+  WinSize {.importc: "struct winsize", header: "<sys/ioctl.h>".} = object
+    ws_row: uint16
+    ws_col: uint16
+    ws_xpixel: uint16
+    ws_ypixel: uint16
+
+var cTIOCGWINSZ {.importc: "TIOCGWINSZ", header: "<sys/ioctl.h>".}: uint
+proc c_ioctl(fd: int32; req: uint; ws: ptr WinSize): int32 {.importc: "ioctl", header: "<sys/ioctl.h>".}
+
+proc isTty*(fd: int = 1): bool =
+  ## whether the file descriptor (1: stdout) is a terminal
+  c_isatty(int32(fd)) == 1'i32
+
+proc ioctlWidth*(): int =
+  ## the width the terminal reports (TIOCGWINSZ on stdout, stderr, stdin), 0 when none does
+  for fd in [1, 2, 0]:
+    var ws = WinSize(ws_row: 0'u16, ws_col: 0'u16, ws_xpixel: 0'u16, ws_ypixel: 0'u16)
+    if c_ioctl(int32(fd), cTIOCGWINSZ, addr ws) == 0'i32 and int(ws.ws_col) > 0: return int(ws.ws_col)
+  return 0
+
+proc terminalWidth*(fallback: int = 80): int =
+  ## $COLUMNS when it is a positive number, else what the terminal reports, else `fallback`
+  let c = getEnv("COLUMNS", "").strip()
+  if c.len > 0:
+    var n = 0
+    var ok = true
+    for ch in c:
+      if ch < '0' or ch > '9': ok = false
+      else: n = n * 10 + ord(ch) - ord('0')
+    if ok and n > 0: return n
+  let w = ioctlWidth()
+  if w > 0: return w
+  return fallback
+
+proc utf8Terminal*(): bool =
+  ## whether the locale says UTF-8: the first of LC_ALL, LC_CTYPE, LANG that is set
+  for v in ["LC_ALL", "LC_CTYPE", "LANG"]:
+    let x = getEnv(v, "")
+    if x.len > 0:
+      let l = x.toLowerAscii()
+      return l.find("utf-8") >= 0 or l.find("utf8") >= 0
+  return false
+
+# ---------------------------------------------------------------- boxes
+
+type
+  BoxOpts* = object
+    title*: string        ## shown in the top edge ("" for none)
+    padding*: int         ## spaces between the border and the text, left and right
+    border*: string       ## the border's style (an escape, "" for none)
+    titleStyle*: string   ## the title's style ("" for none)
+    width*: int           ## the box's whole width; 0: as wide as the text needs
+    maxWidth*: int        ## never wider; 0: the terminal's width
+    ascii*: bool          ## + - | instead of the rounded box characters
+
+proc boxOpts*(title: string = ""; padding: int = 1): BoxOpts =
+  ## the usual box: rounded on a UTF-8 terminal, as wide as its text, at most the terminal
+  BoxOpts(title: title, padding: padding, border: "", titleStyle: "", width: 0, maxWidth: 0,
+          ascii: not utf8Terminal())
+
+proc rep(s: string; n: int): string =
+  result = ""
+  for k in 0 ..< n: result.add s
+
+proc styled(s, style: string): string =
+  if style.len == 0: return s
+  return style & s & Reset
+
+proc boxInner*(o: BoxOpts): int =
+  ## the columns left for text inside a box made with `o`, at the most
+  let maxW = (if o.maxWidth > 0: o.maxWidth else: terminalWidth())
+  let total = (if o.width > 0: min(o.width, maxW) else: maxW)
+  return max(1, total - 2 - 2 * max(0, o.padding))
+
+proc box*(body: seq[string]; o: BoxOpts): seq[string] =
+  ## the lines of `body` in a box; a line too wide for it is wrapped
+  let pad = max(0, o.padding)
+  let maxW = max(4 + 2 * pad, (if o.maxWidth > 0: o.maxWidth else: terminalWidth()))
+  let tl = (if o.ascii: "+" else: "╭")
+  let tr = (if o.ascii: "+" else: "╮")
+  let bl = (if o.ascii: "+" else: "╰")
+  let br = (if o.ascii: "+" else: "╯")
+  let hz = (if o.ascii: "-" else: "─")
+  let vt = (if o.ascii: "|" else: "│")
+  let titleW = displayWidth(o.title)
+  var inner = 0
+  for l in body: inner = max(inner, displayWidth(l))
+  if titleW > 0: inner = max(inner, titleW + 4 - 2 * pad)
+  var total = inner + 2 * pad + 2
+  if o.width > 0: total = o.width
+  if total > maxW: total = maxW
+  inner = total - 2 * pad - 2
+  if titleW > 0 and titleW + 4 > total:
+    inner = max(1, inner)
+  var lines: seq[string] = @[]
+  for l in body:
+    if displayWidth(l) <= inner: lines.add l
+    else:
+      for w in wrap(l, inner): lines.add w
+  result = @[]
+  # the top edge, with the title: ╭─ title ───╮
+  if titleW > 0:
+    let t = truncate(o.title, max(1, total - 6))
+    let fill = total - 2 - 3 - displayWidth(t)
+    result.add styled(tl & hz, o.border) & " " & styled(t, o.titleStyle) & " " & styled(rep(hz, max(0, fill)) & tr, o.border)
+  else:
+    result.add styled(tl & rep(hz, total - 2) & tr, o.border)
+  for l in lines:
+    var row = styled(vt, o.border) & spaces(pad) & l
+    if hasEsc(l): row.add Reset
+    row.add spaces(max(0, inner - displayWidth(l)) + pad)
+    row.add styled(vt, o.border)
+    result.add row
+  result.add styled(bl & rep(hz, total - 2) & br, o.border)
+
+# ---------------------------------------------------------------- hints
+
+proc hintText*(cmd: string; style: string = ""; ascii: bool = false): string =
+  ## a hint as shown: "⟶ CMD" ("-> CMD" in ASCII), in `style`
+  styled((if ascii: "-> " else: "⟶ ") & cmd, style)
+
+proc withHint*(content, hint: string; width: int; right: bool = true; gap: int = 2): seq[string] =
+  ## `content` with `hint` after it: at the right edge of `width` columns (right = true) or
+  ## `gap` spaces after the content; when the two do not fit in `width`, the hint goes on a
+  ## line of its own under the content (right-aligned, or indented as the content is)
+  let cw = displayWidth(content)
+  let hw = displayWidth(hint)
+  if hw == 0: return @[content]
+  if cw + gap + hw <= width:
+    if right: return @[content & spaces(width - cw - hw) & hint]
+    return @[content & spaces(gap) & hint]
+  if right: return @[content, spaces(max(0, width - hw)) & hint]
+  var ind = 0
+  let plain = stripAnsi(content)
+  while ind < plain.len and plain[ind] == ' ': inc ind
+  return @[content, spaces(min(ind + gap, max(0, width - hw))) & hint]

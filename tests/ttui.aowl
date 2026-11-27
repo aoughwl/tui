@@ -1,0 +1,142 @@
+## The tests of tui. Each check prints "ok" or "FAIL"; the last line counts them.
+## The controls at the end check that the checks can fail.
+
+import std/[syncio, strutils, envvars]
+import tui
+
+var fails = 0
+var oks = 0
+
+proc check(name: string; got, want: string) =
+  if name.startsWith("control"):
+    if got != want: inc fails
+    stdout.write "      " & name & ": " & (if got == want: "passed" else: "failed") & "\n"
+    return
+  if got == want:
+    inc oks
+    stdout.write "ok    " & name & "\n"
+  else:
+    inc fails
+    stdout.write "FAIL  " & name & ": got [" & got & "] want [" & want & "]\n"
+
+proc checkI(name: string; got, want: int) = check(name, $got, $want)
+
+proc checkB(name: string; got: bool) = check(name, (if got: "true" else: "false"), "true")
+
+proc setE(k, v: string) =
+  try: putEnv(k, v)
+  except: discard
+
+proc delE(k: string) =
+  try: delEnv(k)
+  except: discard
+
+proc joinL(xs: seq[string]): string =
+  result = ""
+  for k, x in xs:
+    if k > 0: result.add "\n"
+    result.add x
+
+# ---- display width
+checkI("width ascii", displayWidth("hello"), 5)
+checkI("width empty", displayWidth(""), 0)
+checkI("width skips SGR", displayWidth("\e[1;32mhi\e[0m"), 2)
+checkI("width skips a bare reset", displayWidth("a\e[mb"), 2)
+checkI("width skips OSC", displayWidth("\e]8;;http://x\e\\link\e]8;;\e\\"), 4)
+checkI("width CJK is 2", displayWidth("日本語"), 6)
+checkI("width emoji is 2", displayWidth("🐶"), 2)
+checkI("width combining is 0", displayWidth("e\xCC\x81"), 1)          # e + U+0301
+checkI("width zero-width joiner", displayWidth("a\xE2\x80\x8Db"), 2)   # U+200D
+checkI("width box chars are 1", displayWidth("╭─╮"), 3)
+checkI("width arrow is 1", displayWidth("⟶"), 1)
+checkI("width controls are 0", displayWidth("a\tb"), 2)
+check("strip", stripAnsi("\e[2mdim\e[0m x"), "dim x")
+check("padRight", padRight("\e[1mab\e[0m", 4), "\e[1mab\e[0m  ")
+check("padLeft", padLeft("日", 4), "  日")
+check("truncate", truncate("abcdef", 4), "abc…")
+check("truncate fits", truncate("abc", 4), "abc")
+check("truncate wide", truncate("日本語", 5), "日本…")
+
+# ---- wrap
+check("wrap plain", joinL(wrap("the quick brown fox jumps", 10)), "the quick\nbrown fox\njumps")
+check("wrap exact", joinL(wrap("abc def", 7)), "abc def")
+check("wrap long word", joinL(wrap("abcdefghij", 4)), "abcd\nefgh\nij")
+check("wrap newline", joinL(wrap("a b\nc", 10)), "a b\nc")
+check("wrap keeps style over the break",
+      joinL(wrap("\e[32mgreen words here\e[0m tail", 11)),
+      "\e[32mgreen words\e[0m\n\e[32mhere\e[0m tail")
+check("wrap style closed inside a line is not carried", joinL(wrap("\e[1mab\e[0m cd ef", 5)), "\e[1mab\e[0m cd\nef")
+check("wrap wide", joinL(wrap("日本 語語語", 5)), "日本\n語語\n語")
+for l in wrap("one two three four five six seven", 9): checkB("wrap fits 9: " & l, displayWidth(l) <= 9)
+
+# ---- terminal
+setE("COLUMNS", "123")
+checkI("terminalWidth from COLUMNS", terminalWidth(), 123)
+setE("COLUMNS", "x")
+checkB("terminalWidth ignores a bad COLUMNS", terminalWidth() > 0)
+delE("COLUMNS")
+checkB("terminalWidth falls back", terminalWidth(77) > 0)
+checkB("ioctlWidth is 0 or a width", ioctlWidth() >= 0)
+checkB("isTty answers", isTty(1) or not isTty(1))
+setE("LC_ALL", "C")
+checkB("utf8Terminal no under C", not utf8Terminal())
+setE("LC_ALL", "en_US.UTF-8")
+checkB("utf8Terminal yes", utf8Terminal())
+delE("LC_ALL")
+
+# ---- boxes
+var o = boxOpts("note")
+o.ascii = false
+o.maxWidth = 40
+check("box with title", joinL(box(@["Hello.", "How are you?"], o)),
+      "╭─ note ───────╮\n│ Hello.       │\n│ How are you? │\n╰──────────────╯")
+o.title = ""
+check("box without title", joinL(box(@["ab"], o)), "╭────╮\n│ ab │\n╰────╯")
+o.ascii = true
+o.title = "t"
+check("box ascii", joinL(box(@["ab"], o)), "+- t -+\n| ab  |\n+-----+")
+o.ascii = false
+o.title = ""
+o.maxWidth = 10
+let bx = box(@["one two three four"], o)
+check("box wraps to maxWidth", joinL(bx), "╭────────╮\n│ one    │\n│ two    │\n│ three  │\n│ four   │\n╰────────╯")
+for l in bx: checkI("box line width", displayWidth(l), 10)
+o.maxWidth = 40
+o.width = 12
+check("box fixed width", joinL(box(@["a"], o)), "╭──────────╮\n│ a        │\n╰──────────╯")
+o.width = 0
+o.border = sgr(2)
+let styledBox = box(@["x"], o)
+check("box border style", styledBox[1], "\e[2m│\e[0m x \e[2m│\e[0m")
+o.border = ""
+check("box keeps a coloured line and resets it", box(@["\e[32mgo"], o)[1], "│ \e[32mgo\e[0m │")
+o.padding = 0
+check("box no padding", joinL(box(@["日"], o)), "╭──╮\n│日│\n╰──╯")
+o.padding = 2
+o.title = "x"
+check("box title wider than text", box(@["a"], o)[0], "╭─ x ─╮")
+
+# ---- hints
+let h = hintText(":why 2")
+check("hint text", h, "⟶ :why 2")
+check("hint ascii", hintText(":why 2", "", true), "-> :why 2")
+check("hint styled", hintText("q", sgr(2)), "\e[2m⟶ q\e[0m")
+check("hint right", joinL(withHint("abc", h, 20)), "abc" & spaces(9) & h)
+checkI("hint right width", displayWidth(withHint("abc", h, 20)[0]), 20)
+check("hint after", joinL(withHint("abc", h, 20, false)), "abc  " & h)
+check("hint drops to its own line", joinL(withHint("abcdefghijklmnop", h, 20)), "abcdefghijklmnop\n" & spaces(12) & h)
+check("hint after, own line, indented", joinL(withHint("  abcdefghijklmnop", h, 20, false)), "  abcdefghijklmnop\n    " & h)
+check("hint empty", joinL(withHint("abc", "", 20)), "abc")
+
+# ---- controls: a wrong expectation must fail, and is not counted
+let before = fails
+check("control (must FAIL)", $displayWidth("日"), "1")
+check("control wrap (must FAIL)", joinL(wrap("aa bb", 3)), "aa bb")
+let controlsFailed = fails - before
+fails = before
+if controlsFailed == 2: stdout.write "ok    the two controls failed, as they must\n"
+else:
+  stdout.write "FAIL  a control passed\n"
+  inc fails
+stdout.write "tui: " & $oks & " ok, " & $fails & " failed\n"
+if fails > 0: quit(1)
