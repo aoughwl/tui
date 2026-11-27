@@ -14,7 +14,7 @@
 ## Styles are passed in as escape strings (`sgr(2)` is dim); pass "" for no style. The
 ## library never decides on its own whether colour is wanted.
 
-import std/[strutils, envvars]
+import std/[strutils, envvars, syncio]
 
 # ---------------------------------------------------------------- escapes and characters
 
@@ -288,6 +288,20 @@ proc wrap*(s: string; width: int): seq[string] =
   for para in s.split('\n'):
     wrapOne(para, w, result, active)
 
+proc wrapIndent*(s: string; width: int; indent: int): seq[string] =
+  ## `s` wrapped to `width`, every line after the first `indent` spaces in (a hanging indent:
+  ## "  :why N      why turn N's answer ..." with its next lines under the text, not the command)
+  result = @[]
+  let ind = (if indent * 2 >= width: 0 else: max(0, indent))
+  let first = wrap(s, width)
+  if first.len <= 1 or ind == 0: return first
+  result.add first[0]
+  var rest = ""
+  for k in 1 ..< first.len:
+    if k > 1: rest.add ' '
+    rest.add first[k]
+  for x in wrap(rest, width - ind): result.add spaces(ind) & x
+
 # ---------------------------------------------------------------- the terminal
 
 proc c_isatty(fd: int32): int32 {.importc: "isatty", header: "<unistd.h>".}
@@ -347,18 +361,22 @@ type
     width*: int           ## the box's whole width; 0: as wide as the text needs
     maxWidth*: int        ## never wider; 0: the terminal's width
     ascii*: bool          ## + - | instead of the rounded box characters
+    dashed*: bool         ## ┄ ┆ edges (rounded corners kept): a box set apart from the others
+    footer*: string       ## shown in the bottom edge, at the right ("" for none)
 
 proc boxOpts*(title: string = ""; padding: int = 1): BoxOpts =
   ## the usual box: rounded on a UTF-8 terminal, as wide as its text, at most the terminal
   BoxOpts(title: title, padding: padding, border: "", titleStyle: "", width: 0, maxWidth: 0,
-          ascii: not utf8Terminal())
+          ascii: not utf8Terminal(), dashed: false, footer: "")
 
 proc rep(s: string; n: int): string =
   result = ""
   for k in 0 ..< n: result.add s
 
-proc styled(s, style: string): string =
-  if style.len == 0: return s
+
+proc styled*(s, style: string): string =
+  ## `s` in `style` (an escape string), reset after it; `s` as it is when `style` is ""
+  if style.len == 0 or s.len == 0: return s
   return style & s & Reset
 
 proc boxInner*(o: BoxOpts): int =
@@ -375,12 +393,13 @@ proc box*(body: seq[string]; o: BoxOpts): seq[string] =
   let tr = (if o.ascii: "+" else: "╮")
   let bl = (if o.ascii: "+" else: "╰")
   let br = (if o.ascii: "+" else: "╯")
-  let hz = (if o.ascii: "-" else: "─")
-  let vt = (if o.ascii: "|" else: "│")
+  let hz = (if o.ascii: "-" elif o.dashed: "┄" else: "─")
+  let vt = (if o.ascii: (if o.dashed: ":" else: "|") elif o.dashed: "┆" else: "│")
   let titleW = displayWidth(o.title)
   var inner = 0
   for l in body: inner = max(inner, displayWidth(l))
   if titleW > 0: inner = max(inner, titleW + 4 - 2 * pad)
+  if o.footer.len > 0: inner = max(inner, displayWidth(o.footer) + 4 - 2 * pad)
   var total = inner + 2 * pad + 2
   if o.width > 0: total = o.width
   if total > maxW: total = maxW
@@ -406,7 +425,11 @@ proc box*(body: seq[string]; o: BoxOpts): seq[string] =
     row.add spaces(max(0, inner - displayWidth(l)) + pad)
     row.add styled(vt, o.border)
     result.add row
-  result.add styled(bl & rep(hz, total - 2) & br, o.border)
+  let fw = displayWidth(o.footer)
+  if fw > 0 and fw + 6 <= total:
+    result.add styled(bl & rep(hz, total - 5 - fw) & " ", o.border) & o.footer & styled(" " & hz & br, o.border)
+  else:
+    result.add styled(bl & rep(hz, total - 2) & br, o.border)
 
 # ---------------------------------------------------------------- hints
 
@@ -429,3 +452,913 @@ proc withHint*(content, hint: string; width: int; right: bool = true; gap: int =
   let plain = stripAnsi(content)
   while ind < plain.len and plain[ind] == ' ': inc ind
   return @[content, spaces(min(ind + gap, max(0, width - hw))) & hint]
+
+# ---------------------------------------------------------------- styled spans
+
+
+type
+  Span* = object
+    text*: string         ## the text, no escapes in it
+    style*: string        ## its style ("" for none)
+
+proc span*(text: string; style: string = ""): Span = Span(text: text, style: style)
+
+proc render*(xs: seq[Span]): string =
+  ## the spans as one string, each in its style
+  result = ""
+  for x in xs: result.add styled(x.text, x.style)
+
+proc spanWidth*(xs: seq[Span]): int =
+  result = 0
+  for x in xs: result += displayWidth(x.text)
+
+# ---------------------------------------------------------------- the terminal: size, raw mode, screen
+
+var cTIOCGWINSZ2 {.importc: "TIOCGWINSZ", header: "<sys/ioctl.h>".}: uint
+
+proc ioctlSize*(): (int, int) =
+  ## the terminal's (columns, rows) by ioctl on stdout, stderr, stdin; (0, 0) when none answers
+  for fd in [1, 2, 0]:
+    var ws = WinSize(ws_row: 0'u16, ws_col: 0'u16, ws_xpixel: 0'u16, ws_ypixel: 0'u16)
+    if c_ioctl(int32(fd), cTIOCGWINSZ2, addr ws) == 0'i32 and int(ws.ws_col) > 0 and int(ws.ws_row) > 0:
+      return (int(ws.ws_col), int(ws.ws_row))
+  return (0, 0)
+
+proc envNum(name: string): int =
+  let c = getEnv(name, "").strip()
+  if c.len == 0: return 0
+  var n = 0
+  for ch in c:
+    if ch < '0' or ch > '9': return 0
+    n = n * 10 + ord(ch) - ord('0')
+  return n
+
+proc terminalHeight*(fallback: int = 24): int =
+  ## $LINES when it is a positive number, else what the terminal reports, else `fallback`
+  let n = envNum("LINES")
+  if n > 0: return n
+  let (w, h) = ioctlSize()
+  if w > 0 and h > 0: return h
+  return fallback
+
+proc liveSize*(fallbackW: int = 80; fallbackH: int = 24): (int, int) =
+  ## the size to draw a full screen at, asked again each frame (so a resize is seen without a
+  ## signal handler): the terminal's own size first, then $COLUMNS / $LINES, then the fallbacks
+  let (w, h) = ioctlSize()
+  if w > 0 and h > 0: return (w, h)
+  let cw = envNum("COLUMNS")
+  let ch = envNum("LINES")
+  return ((if cw > 0: cw else: fallbackW), (if ch > 0: ch else: fallbackH))
+
+type
+  Termios {.importc: "struct termios", header: "<termios.h>".} = object
+    c_iflag: uint32
+    c_oflag: uint32
+    c_cflag: uint32
+    c_lflag: uint32
+    c_cc: array[32, uint8]
+
+var cICANON {.importc: "ICANON", header: "<termios.h>".}: uint32
+var cECHO {.importc: "ECHO", header: "<termios.h>".}: uint32
+var cISIG {.importc: "ISIG", header: "<termios.h>".}: uint32
+var cIEXTEN {.importc: "IEXTEN", header: "<termios.h>".}: uint32
+var cIXON {.importc: "IXON", header: "<termios.h>".}: uint32
+var cICRNL {.importc: "ICRNL", header: "<termios.h>".}: uint32
+var cBRKINT {.importc: "BRKINT", header: "<termios.h>".}: uint32
+var cISTRIP {.importc: "ISTRIP", header: "<termios.h>".}: uint32
+var cVMIN {.importc: "VMIN", header: "<termios.h>".}: int32
+var cVTIME {.importc: "VTIME", header: "<termios.h>".}: int32
+var cTCSAFLUSH {.importc: "TCSAFLUSH", header: "<termios.h>".}: int32
+var cTCSANOW {.importc: "TCSANOW", header: "<termios.h>".}: int32
+proc c_tcgetattr(fd: int32; t: ptr Termios): int32 {.importc: "tcgetattr", header: "<termios.h>".}
+proc c_tcsetattr(fd: int32; act: int32; t: ptr Termios): int32 {.importc: "tcsetattr", header: "<termios.h>".}
+
+var savedTio: Termios
+var rawFd = -1
+
+proc rawMode*(): bool =
+  ## whether `enableRaw` is in force
+  rawFd >= 0
+
+proc enableRaw*(fd: int = 0): bool =
+  ## the terminal on `fd` in raw mode: keys one at a time, no echo, Ctrl-C and Ctrl-Z arrive as
+  ## keys (bytes 3 and 26) instead of signals; output still turns "\n" into a new line. False
+  ## when `fd` is not a terminal. `disableRaw` puts back exactly what was there.
+  if rawFd >= 0: return true
+  if c_isatty(int32(fd)) != 1'i32: return false
+  if c_tcgetattr(int32(fd), addr savedTio) != 0'i32: return false
+  var t = savedTio
+  t.c_lflag = t.c_lflag and not (cICANON or cECHO or cISIG or cIEXTEN)
+  t.c_iflag = t.c_iflag and not (cIXON or cICRNL or cBRKINT or cISTRIP)
+  t.c_cc[int(cVMIN)] = 1'u8
+  t.c_cc[int(cVTIME)] = 0'u8
+  if c_tcsetattr(int32(fd), cTCSAFLUSH, addr t) != 0'i32: return false
+  rawFd = fd
+  return true
+
+proc disableRaw*() =
+  ## the terminal as it was before `enableRaw` (nothing when raw mode is not on)
+  if rawFd < 0: return
+  discard c_tcsetattr(int32(rawFd), cTCSANOW, addr savedTio)
+  rawFd = -1
+
+const
+  AltScreenOn* = "\e[?1049h"    ## the alternate screen (the scrollback is left as it was)
+  AltScreenOff* = "\e[?1049l"
+  HideCursor* = "\e[?25l"
+  ShowCursor* = "\e[?25h"
+  ClearScreen* = "\e[2J"
+  ClearLine* = "\e[2K"
+  ClearToEnd* = "\e[K"          ## from the cursor to the end of the line
+
+proc moveTo*(col, row: int): string =
+  ## the escape that puts the cursor at column `col`, row `row` (both from 0)
+  result = "\e["
+  result.add $(row + 1)
+  result.add ';'
+  result.add $(col + 1)
+  result.add 'H'
+
+proc cursorLeft*(n: int): string =
+  if n <= 0: return ""
+  result = "\e["
+  result.add $n
+  result.add 'D'
+
+proc cursorRight*(n: int): string =
+  if n <= 0: return ""
+  result = "\e["
+  result.add $n
+  result.add 'C'
+
+# ---------------------------------------------------------------- keys
+
+type
+  KeyKind* = enum
+    kNone, kChar, kEnter, kTab, kBackTab, kBackspace, kDelete, kInsert, kEsc,
+    kUp, kDown, kLeft, kRight, kHome, kEnd, kPageUp, kPageDown, kCtrl, kFn, kUnknown
+  Key* = object
+    kind*: KeyKind
+    ch*: string           ## kChar: the character (UTF-8); kCtrl: the letter ("c" for Ctrl-C)
+    n*: int               ## kFn: its number (F1 is 1)
+    ctrl*: bool           ## with Ctrl (arrows, Home, End ...)
+    alt*: bool            ## with Alt (or Esc before it)
+    shift*: bool
+
+proc key*(kind: KeyKind; ch: string = ""): Key = Key(kind: kind, ch: ch)
+
+proc mods(k: var Key; m: int) =
+  ## xterm's modifier parameter: 1 + (shift 1, alt 2, ctrl 4)
+  let b = m - 1
+  if b <= 0: return
+  k.shift = (b and 1) != 0
+  k.alt = (b and 2) != 0
+  k.ctrl = (b and 4) != 0
+
+proc decodeKey*(s: string; i: var int): Key =
+  ## the key whose bytes start at s[i]; `i` moves past them. An Esc at the very end is the Esc
+  ## key itself; an escape sequence this does not know is kUnknown (its bytes skipped).
+  if i >= s.len: return key(kNone)
+  let b = ord(s[i])
+  if b == 27:
+    if i + 1 >= s.len:
+      inc i
+      return key(kEsc)
+    let c = s[i + 1]
+    if c == '[' or c == 'O':
+      # CSI or SS3: parameters (digits and ;), then a final byte
+      var j = i + 2
+      var params: seq[int] = @[]
+      var cur = -1
+      while j < s.len and (s[j] in {'0' .. '9'} or s[j] == ';'):
+        if s[j] == ';':
+          params.add max(cur, 0)
+          cur = -1
+        else: cur = max(cur, 0) * 10 + ord(s[j]) - ord('0')
+        inc j
+      if cur >= 0: params.add cur
+      if j >= s.len:
+        i = s.len
+        return key(kUnknown)
+      let fin = s[j]
+      i = j + 1
+      var k = key(kUnknown)
+      case fin
+      of 'A': k = key(kUp)
+      of 'B': k = key(kDown)
+      of 'C': k = key(kRight)
+      of 'D': k = key(kLeft)
+      of 'H': k = key(kHome)
+      of 'F': k = key(kEnd)
+      of 'Z': k = key(kBackTab)
+      of 'P': k = Key(kind: kFn, n: 1)
+      of 'Q': k = Key(kind: kFn, n: 2)
+      of 'R': k = Key(kind: kFn, n: 3)
+      of 'S': k = Key(kind: kFn, n: 4)
+      of '~':
+        let p = (if params.len > 0: params[0] else: 0)
+        case p
+        of 1, 7: k = key(kHome)
+        of 4, 8: k = key(kEnd)
+        of 2: k = key(kInsert)
+        of 3: k = key(kDelete)
+        of 5: k = key(kPageUp)
+        of 6: k = key(kPageDown)
+        of 15: k = Key(kind: kFn, n: 5)
+        of 17, 18, 19, 20, 21: k = Key(kind: kFn, n: p - 11)
+        of 23, 24: k = Key(kind: kFn, n: p - 12)
+        else: k = key(kUnknown)
+      else: k = key(kUnknown)
+      if params.len >= 2: mods(k, params[1])
+      return k
+    # Esc then a key: that key with Alt
+    i += 1
+    var k = decodeKey(s, i)
+    k.alt = true
+    return k
+  if b == 13 or b == 10:
+    inc i
+    return key(kEnter)
+  if b == 9:
+    inc i
+    return key(kTab)
+  if b == 127 or b == 8:
+    inc i
+    return key(kBackspace)
+  if b >= 1 and b <= 26:
+    inc i
+    var l = ""
+    l.add chr(ord('a') + b - 1)
+    return Key(kind: kCtrl, ch: l)
+  if b < 32:
+    inc i
+    return key(kUnknown)
+  var n = 1
+  discard runeAt(s, i, n)
+  let ch = s.substr(i, i + n - 1)
+  i += n
+  return key(kChar, ch)
+
+proc decodeKeys*(s: string): seq[Key] =
+  ## every key in a run of bytes
+  result = @[]
+  var i = 0
+  while i < s.len:
+    let k = decodeKey(s, i)
+    if k.kind != kNone: result.add k
+
+proc keyName*(k: Key): string =
+  ## a key as a short name: "→", "Home", "C-c", "a", "Space", "M-x", "S-Tab"
+  var base = ""
+  case k.kind
+  of kChar: base = (if k.ch == " ": "Space" else: k.ch)
+  of kEnter: base = "Enter"
+  of kTab: base = "Tab"
+  of kBackTab: base = "S-Tab"
+  of kBackspace: base = "Backspace"
+  of kDelete: base = "Delete"
+  of kInsert: base = "Insert"
+  of kEsc: base = "Esc"
+  of kUp: base = "↑"
+  of kDown: base = "↓"
+  of kLeft: base = "←"
+  of kRight: base = "→"
+  of kHome: base = "Home"
+  of kEnd: base = "End"
+  of kPageUp: base = "PgUp"
+  of kPageDown: base = "PgDn"
+  of kCtrl: base = "C-" & k.ch
+  of kFn: base = "F" & $k.n
+  of kNone: base = "none"
+  of kUnknown: base = "?"
+  if k.ctrl and k.kind != kCtrl: base = "C-" & base
+  if k.alt: base = "M-" & base
+  return base
+
+proc keysFromNames*(names: string): seq[Key] =
+  ## keys written as names, separated by spaces ("→ → End q", "Right Right C-c"), the names
+  ## `keyName` gives and these: Left Right Up Down PgUp PgDn Space Enter Tab Esc; a word not
+  ## known is typed as its characters. For scripted runs and tests.
+  result = @[]
+  for w in names.splitWhitespace():
+    case w
+    of "→", "Right": result.add key(kRight)
+    of "←", "Left": result.add key(kLeft)
+    of "↑", "Up": result.add key(kUp)
+    of "↓", "Down": result.add key(kDown)
+    of "Home": result.add key(kHome)
+    of "End": result.add key(kEnd)
+    of "PgUp", "PageUp": result.add key(kPageUp)
+    of "PgDn", "PageDown": result.add key(kPageDown)
+    of "Space": result.add key(kChar, " ")
+    of "Enter": result.add key(kEnter)
+    of "Tab": result.add key(kTab)
+    of "S-Tab": result.add key(kBackTab)
+    of "Esc": result.add key(kEsc)
+    of "Backspace": result.add key(kBackspace)
+    of "Delete": result.add key(kDelete)
+    else:
+      if w.len == 3 and w.startsWith("C-") and w[2] in {'a' .. 'z'}:
+        result.add Key(kind: kCtrl, ch: w.substr(2))
+      else:
+        for k in decodeKeys(w): result.add k
+
+type
+  PollFd {.importc: "struct pollfd", header: "<poll.h>".} = object
+    fd: int32
+    events: int16
+    revents: int16
+
+var cPOLLIN {.importc: "POLLIN", header: "<poll.h>".}: int16
+proc c_poll(fds: ptr PollFd; n: uint; timeout: int32): int32 {.importc: "poll", header: "<poll.h>".}
+proc c_read(fd: int32; buf: pointer; n: uint): int {.importc: "read", header: "<unistd.h>".}
+
+proc waitInput*(fd: int; ms: int): bool =
+  ## whether bytes are there to read on `fd` within `ms` milliseconds (-1: wait for ever)
+  var p = PollFd(fd: int32(fd), events: cPOLLIN, revents: 0'i16)
+  return c_poll(addr p, 1'u, int32(ms)) > 0'i32
+
+proc readBytes*(fd: int): string =
+  ## the bytes there are now on `fd` (at most 256, read one at a time), "" at the end of input
+  result = ""
+  var b: char = '\0'
+  while result.len < 256:
+    let n = c_read(int32(fd), addr b, 1'u)
+    if n <= 0: return
+    result.add b
+    if not waitInput(fd, 0): return
+
+var keyEof* = false        ## set when the input ended (readKeys gives no more keys)
+
+proc readKeys*(ms: int = -1; fd: int = 0): seq[Key] =
+  ## the keys typed within `ms` milliseconds (-1: wait for one), none on a timeout. A lone Esc
+  ## waits 40 ms for the rest of a sequence before it counts as the Esc key.
+  result = @[]
+  if not waitInput(fd, ms): return
+  var s = readBytes(fd)
+  if s.len == 0:
+    keyEof = true
+    return
+  while s.len > 0 and s[s.len - 1] == '\e' or (s.len >= 2 and s[s.len - 2] == '\e' and s[s.len - 1] in {'[', 'O'}):
+    if not waitInput(fd, 40): break
+    let more = readBytes(fd)
+    if more.len == 0: break
+    s.add more
+  return decodeKeys(s)
+
+# ---------------------------------------------------------------- a canvas of cells, and its frames
+
+type
+  Cell = object
+    ch: string            # "" is the right half of a wide character
+    st: string            # the SGR escapes in force for it ("" plain)
+  Canvas* = object
+    w*, h*: int
+    cells: seq[Cell]
+  Rect* = object
+    x*, y*, w*, h*: int
+
+proc rect*(x, y, w, h: int): Rect = Rect(x: x, y: y, w: max(0, w), h: max(0, h))
+
+proc newCanvas*(w, h: int): Canvas =
+  ## a canvas of `w` x `h` cells, all spaces
+  result = Canvas(w: max(0, w), h: max(0, h), cells: @[])
+  for k in 0 ..< result.w * result.h: result.cells.add Cell(ch: " ", st: "")
+
+proc area*(c: Canvas): Rect = rect(0, 0, c.w, c.h)
+
+proc setCell(c: var Canvas; x, y: int; ch, st: string) =
+  if x < 0 or y < 0 or x >= c.w or y >= c.h: return
+  c.cells[y * c.w + x] = Cell(ch: ch, st: st)
+
+proc put*(c: var Canvas; x, y: int; s: string; maxW: int = -1; style: string = ""): int =
+  ## `s` (escapes in it are kept as styles) written at column x, row y, cut at `maxW` columns
+  ## (-1: the canvas' edge); `style` is put under the string's own escapes. The columns written.
+  if y < 0 or y >= c.h: return 0
+  let lim = (if maxW < 0: c.w - x else: min(maxW, c.w - x))
+  var cur = style
+  var col = 0
+  var i = 0
+  while i < s.len and col < lim:
+    let e = escLen(s, i)
+    if e > 0:
+      let es = s.substr(i, i + e - 1)
+      if es.len >= 3 and es[es.len - 1] == 'm' and es[1] == '[':
+        let body = es.substr(2, es.len - 2)
+        if body == "" or body == "0": cur = style
+        else: cur.add es
+      i += e
+      continue
+    var n = 1
+    let cp = runeAt(s, i, n)
+    let cw = runeWidth(cp)
+    if cw == 0:
+      # a combining mark: onto the cell before it
+      if col > 0 and x + col - 1 >= 0 and x + col - 1 < c.w:
+        c.cells[y * c.w + x + col - 1].ch.add s.substr(i, i + n - 1)
+      i += n
+      continue
+    if col + cw > lim: break
+    setCell(c, x + col, y, s.substr(i, i + n - 1), cur)
+    if cw == 2: setCell(c, x + col + 1, y, "", cur)
+    col += cw
+    i += n
+  return col
+
+proc fill*(c: var Canvas; r: Rect; ch: string = " "; style: string = "") =
+  for yy in r.y ..< r.y + r.h:
+    for xx in r.x ..< r.x + r.w: setCell(c, xx, yy, ch, style)
+
+proc rowText*(c: Canvas; y: int): string =
+  ## row y as a string: its characters, each style set once where it changes
+  result = ""
+  var cur = ""
+  for x in 0 ..< c.w:
+    let cl = c.cells[y * c.w + x]
+    if cl.st != cur:
+      if cur.len > 0: result.add Reset
+      result.add cl.st
+      cur = cl.st
+    result.add cl.ch
+  if cur.len > 0: result.add Reset
+
+proc lines*(c: Canvas): seq[string] =
+  ## the canvas, a string a row
+  result = @[]
+  for y in 0 ..< c.h: result.add c.rowText(y)
+
+proc plainLines*(c: Canvas): seq[string] =
+  ## the canvas without its styles, each row without its trailing spaces (for goldens)
+  result = @[]
+  for y in 0 ..< c.h:
+    var l = ""
+    for x in 0 ..< c.w: l.add c.cells[y * c.w + x].ch
+    var e = l.len
+    while e > 0 and l[e - 1] == ' ': dec e
+    result.add l.substr(0, e - 1)
+
+type
+  Screen* = object
+    ## what is on the terminal now, so a frame writes only the rows that changed
+    w*, h*: int
+    shown: seq[string]
+
+proc newScreen*(): Screen = Screen(w: 0, h: 0, shown: @[])
+
+proc frame*(sc: var Screen; c: Canvas): string =
+  ## the escapes that turn the terminal into canvas `c`: every row when the size changed (or
+  ## on the first frame), else only the rows that differ
+  result = ""
+  let full = c.w != sc.w or c.h != sc.h or sc.shown.len != c.h
+  if full:
+    result.add "\e[0m" & ClearScreen
+    sc.shown = @[]
+    for y in 0 ..< c.h: sc.shown.add "\x01"
+    sc.w = c.w
+    sc.h = c.h
+  for y in 0 ..< c.h:
+    let r = c.rowText(y)
+    if r != sc.shown[y]:
+      result.add moveTo(0, y)
+      result.add r
+      sc.shown[y] = r
+
+# ---------------------------------------------------------------- layout
+
+proc splitSizes(total: int; sizes: seq[int]): seq[int] =
+  ## fixed sizes (> 0) first, cut when they do not fit; the rest shared by the 0s, the first
+  ## ones getting the remainder
+  result = @[]
+  var fixed = 0
+  var flex = 0
+  for s in sizes:
+    if s > 0: fixed += s
+    else: inc flex
+  let rest = max(0, total - fixed)
+  var used = 0
+  var k = 0
+  for s in sizes:
+    var v = 0
+    if s > 0: v = min(s, max(0, total - used))
+    else:
+      v = rest div flex
+      if k < rest mod flex: inc v
+      inc k
+    used += v
+    result.add v
+
+proc splitRows*(r: Rect; sizes: seq[int]): seq[Rect] =
+  ## `r` cut into rows of these heights (0: an equal share of what is left)
+  result = @[]
+  var y = r.y
+  for h in splitSizes(r.h, sizes):
+    result.add rect(r.x, y, r.w, h)
+    y += h
+
+proc splitCols*(r: Rect; sizes: seq[int]): seq[Rect] =
+  ## `r` cut into columns of these widths (0: an equal share of what is left)
+  result = @[]
+  var x = r.x
+  for w in splitSizes(r.w, sizes):
+    result.add rect(x, r.y, w, r.h)
+    x += w
+
+proc shrink*(r: Rect; by: int = 1): Rect =
+  ## `r` with `by` cells taken off every side
+  rect(r.x + by, r.y + by, r.w - 2 * by, r.h - 2 * by)
+
+type
+  PaneOpts* = object
+    title*: string        ## in the top edge
+    footer*: string       ## in the bottom edge, at the right ("" for none)
+    border*: string       ## the border's style
+    titleStyle*: string
+    scroll*: int          ## the first line shown
+    ascii*: bool
+    wrapLines*: bool      ## wrap long lines (else they are cut with "…")
+
+proc paneOpts*(title: string = ""; border: string = ""): PaneOpts =
+  PaneOpts(title: title, footer: "", border: border, titleStyle: "", scroll: 0, ascii: not utf8Terminal(), wrapLines: true)
+
+proc paneLines*(lines: seq[string]; width: int; wrapLines: bool = true): seq[string] =
+  ## the lines as a pane `width` columns inside shows them: wrapped (a line's indent kept on
+  ## its pieces) or cut
+  result = @[]
+  for l in lines:
+    if displayWidth(l) <= width: result.add l
+    elif not wrapLines: result.add truncate(l, width)
+    else:
+      let p = stripAnsi(l)
+      var ind = 0
+      while ind < p.len and p[ind] == ' ': inc ind
+      if ind * 2 >= width: ind = 0
+      let ps = wrap(l, width)
+      if ps.len <= 1 or ind == 0:
+        for x in ps: result.add x
+      else:
+        result.add ps[0]
+        var rest = ""
+        for k in 1 ..< ps.len:
+          if k > 1: rest.add ' '
+          rest.add ps[k]
+        for x in wrap(rest, width - ind): result.add spaces(ind) & x
+
+proc drawFrame*(c: var Canvas; r: Rect; o: PaneOpts) =
+  ## a rounded border round `r`, the title in its top edge and the footer in its bottom one
+  if r.w < 2 or r.h < 2: return
+  let tl = (if o.ascii: "+" else: "╭")
+  let tr = (if o.ascii: "+" else: "╮")
+  let bl = (if o.ascii: "+" else: "╰")
+  let br = (if o.ascii: "+" else: "╯")
+  let hz = (if o.ascii: "-" else: "─")
+  let vt = (if o.ascii: "|" else: "│")
+  for xx in r.x + 1 ..< r.x + r.w - 1:
+    setCell(c, xx, r.y, hz, o.border)
+    setCell(c, xx, r.y + r.h - 1, hz, o.border)
+  for yy in r.y + 1 ..< r.y + r.h - 1:
+    setCell(c, r.x, yy, vt, o.border)
+    setCell(c, r.x + r.w - 1, yy, vt, o.border)
+  setCell(c, r.x, r.y, tl, o.border)
+  setCell(c, r.x + r.w - 1, r.y, tr, o.border)
+  setCell(c, r.x, r.y + r.h - 1, bl, o.border)
+  setCell(c, r.x + r.w - 1, r.y + r.h - 1, br, o.border)
+  if o.title.len > 0 and r.w > 6:
+    let t = " " & truncate(o.title, r.w - 6) & " "
+    discard c.put(r.x + 2, r.y, t, r.w - 4, o.titleStyle)
+  if o.footer.len > 0 and r.w > 6:
+    let f = " " & truncate(o.footer, r.w - 6) & " "
+    let fw = displayWidth(f)
+    discard c.put(r.x + r.w - 2 - fw, r.y + r.h - 1, f, fw, o.border)
+
+proc pane*(c: var Canvas; r: Rect; lines: seq[string]; o: PaneOpts): int =
+  ## the lines in a bordered pane at `r` (one space inside the border), from line `o.scroll`;
+  ## "↓ N more" in the bottom edge when lines are below, "↑" when lines are above. The number of
+  ## lines the pane holds once laid out (for scrolling).
+  let inner = rect(r.x + 2, r.y + 1, r.w - 4, r.h - 2)
+  let ls = paneLines(lines, max(1, inner.w), o.wrapLines)
+  var o2 = o
+  let top = max(0, min(o.scroll, max(0, ls.len - inner.h)))
+  let below = ls.len - top - inner.h
+  if o2.footer.len == 0 and (below > 0 or top > 0):
+    var f = ""
+    if top > 0: f.add (if o.ascii: "^ " else: "↑ ") & $top
+    if below > 0:
+      if f.len > 0: f.add "  "
+      f.add (if o.ascii: "v " else: "↓ ") & $below & " more"
+    o2.footer = f
+  drawFrame(c, r, o2)
+  for k in 0 ..< inner.h:
+    if top + k >= ls.len: break
+    discard c.put(inner.x, inner.y + k, ls[top + k], inner.w)
+  return ls.len
+
+# ---------------------------------------------------------------- progress, spinner
+
+proc spinner*(n: int; ascii: bool = false): string =
+  ## frame n of a spinner: braille dots, or | / - \ in ASCII
+  const dots = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+  const plain = ["|", "/", "-", "\\"]
+  if ascii: return plain[((n mod 4) + 4) mod 4]
+  return dots[((n mod 10) + 10) mod 10]
+
+proc barCol*(width, pos, total: int): int =
+  ## the column of a bar `width` wide that step `pos` of `total` (0-based) falls at
+  if total <= 1 or width <= 1: return 0
+  return min(width - 1, (pos * (width - 1) + (total - 1) div 2) div (total - 1))
+
+proc progressBar*(width, pos, total: int; marks: seq[int] = @[]; done: string = ""; todo: string = "";
+                  ascii: bool = false): string =
+  ## a bar `width` columns wide for step `pos` of `total` (0-based): done in `done`'s style, the
+  ## rest in `todo`'s, a tick at each mark (a step number), the step itself as a knob
+  result = ""
+  let at = barCol(width, pos, total)
+  var mk: seq[int] = @[]
+  for m in marks: mk.add barCol(width, m, total)
+  let full = (if ascii: "=" else: "━")
+  let empty = (if ascii: "-" else: "─")
+  let tick = (if ascii: "+" else: "┼")
+  let knob = (if ascii: "O" else: "●")
+  var cur = ""
+  for x in 0 ..< width:
+    let isDone = x <= at
+    let st = (if isDone: done else: todo)
+    if st != cur:
+      if cur.len > 0: result.add Reset
+      result.add st
+      cur = st
+    if x == at: result.add knob
+    elif x in mk: result.add tick
+    else: result.add (if isDone: full else: empty)
+  if cur.len > 0: result.add Reset
+
+# ---------------------------------------------------------------- a line editor
+
+proc runeStarts(s: string): seq[int] =
+  result = @[]
+  var i = 0
+  while i < s.len:
+    result.add i
+    var n = 1
+    discard runeAt(s, i, n)
+    i += n
+
+proc commonPrefix(xs: seq[string]): string =
+  if xs.len == 0: return ""
+  result = xs[0]
+  for x in xs:
+    var k = 0
+    while k < result.len and k < x.len and result[k] == x[k]: inc k
+    result = result.substr(0, k - 1)
+
+type
+  EditResult* = object
+    ok*: bool             ## false at the end of input (Ctrl-D on an empty line)
+    line*: string
+  LineEdit* = object
+    ## a line being edited: its text, the cursor, the history entry shown, a search
+    buf*: string
+    cur*: int             ## the cursor: a byte offset at a character's start
+    hi*: int              ## the history entry shown (history.len: the line being typed)
+    draft*: string        ## the line being typed, while the history is walked
+    searching*: bool      ## C-r: searching the history backwards
+    query*: string
+    found*: int
+    done*: bool           ## Enter (ok) or the end of input (not ok)
+    ok*: bool
+    listed*: seq[string]  ## Tab with several completions: what they are (shown, then cleared)
+
+proc newLineEdit*(historyLen: int): LineEdit =
+  LineEdit(buf: "", cur: 0, hi: historyLen, draft: "", searching: false, query: "", found: -1,
+           done: false, ok: false, listed: @[])
+
+proc prevStart(s: string; cur: int): int =
+  if cur <= 0: return 0
+  let st = runeStarts(s.substr(0, cur - 1))
+  return st[st.len - 1]
+
+proc nextEnd(s: string; cur: int): int =
+  if cur >= s.len: return s.len
+  var n = 1
+  discard runeAt(s, cur, n)
+  return cur + n
+
+proc wordBack(s: string; cur: int): int =
+  var j = cur
+  while j > 0 and s[j - 1] == ' ': dec j
+  while j > 0 and s[j - 1] != ' ': dec j
+  return j
+
+proc wordFwd(s: string; cur: int): int =
+  var j = cur
+  while j < s.len and s[j] == ' ': inc j
+  while j < s.len and s[j] != ' ': inc j
+  return j
+
+proc searchBack(e: var LineEdit; history: seq[string]; fromIdx: int) =
+  e.found = -1
+  if e.query.len == 0: return
+  for j in countdown(min(fromIdx, history.len - 1), 0):
+    if history[j].find(e.query) >= 0:
+      e.found = j
+      return
+
+proc setText(e: var LineEdit; s: string) =
+  e.buf = s
+  e.cur = s.len
+
+proc finish(e: var LineEdit; history: var seq[string]) =
+  e.done = true
+  e.ok = true
+  if e.buf.strip().len > 0 and (history.len == 0 or history[history.len - 1] != e.buf): history.add e.buf
+
+proc feed*(e: var LineEdit; k: Key; history: var seq[string]; words: seq[string] = @[]) =
+  ## one key into the line (the editor without a terminal: tests drive it with this)
+  if e.searching:
+    case k.kind
+    of kChar:
+      e.query.add k.ch
+      e.searchBack(history, history.len - 1)
+      return
+    of kBackspace:
+      e.query = e.query.substr(0, prevStart(e.query, e.query.len) - 1)
+      e.searchBack(history, history.len - 1)
+      return
+    of kCtrl:
+      if k.ch == "r":
+        e.searchBack(history, (if e.found >= 0: e.found - 1 else: history.len - 1))
+        return
+      e.searching = false
+      if k.ch == "c" or k.ch == "g": return
+      if e.found >= 0: e.setText(history[e.found])
+      return
+    of kEnter:
+      e.searching = false
+      if e.found >= 0: e.setText(history[e.found])
+      e.finish(history)
+      return
+    else:
+      e.searching = false
+      if e.found >= 0: e.setText(history[e.found])
+      # and the key acts on the line found
+  case k.kind
+  of kEnter: e.finish(history)
+  of kChar:
+    if not k.alt:
+      e.buf = e.buf.substr(0, e.cur - 1) & k.ch & e.buf.substr(e.cur)
+      e.cur += k.ch.len
+  of kLeft: e.cur = (if k.ctrl or k.alt: wordBack(e.buf, e.cur) else: prevStart(e.buf, e.cur))
+  of kRight: e.cur = (if k.ctrl or k.alt: wordFwd(e.buf, e.cur) else: nextEnd(e.buf, e.cur))
+  of kHome: e.cur = 0
+  of kEnd: e.cur = e.buf.len
+  of kBackspace:
+    let p = prevStart(e.buf, e.cur)
+    e.buf = e.buf.substr(0, p - 1) & e.buf.substr(e.cur)
+    e.cur = p
+  of kDelete:
+    e.buf = e.buf.substr(0, e.cur - 1) & e.buf.substr(nextEnd(e.buf, e.cur))
+  of kUp:
+    if e.hi > 0:
+      if e.hi == history.len: e.draft = e.buf
+      dec e.hi
+      e.setText(history[e.hi])
+  of kDown:
+    if e.hi < history.len:
+      inc e.hi
+      e.setText(if e.hi == history.len: e.draft else: history[e.hi])
+  of kTab:
+    var j = e.cur
+    while j > 0 and e.buf[j - 1] != ' ': dec j
+    let w = e.buf.substr(j, e.cur - 1)
+    var ms: seq[string] = @[]
+    for x in words:
+      if x.startsWith(w) and x notin ms: ms.add x
+    if ms.len >= 1:
+      var c2 = commonPrefix(ms)
+      if ms.len == 1: c2.add ' '
+      if c2.len > w.len:
+        e.buf = e.buf.substr(0, j - 1) & c2 & e.buf.substr(e.cur)
+        e.cur = j + c2.len
+      elif ms.len > 1: e.listed = ms
+  of kCtrl:
+    case k.ch
+    of "a": e.cur = 0
+    of "e": e.cur = e.buf.len
+    of "b": e.cur = prevStart(e.buf, e.cur)
+    of "f": e.cur = nextEnd(e.buf, e.cur)
+    of "u":
+      e.buf = e.buf.substr(e.cur)
+      e.cur = 0
+    of "k": e.buf = e.buf.substr(0, e.cur - 1)
+    of "w":
+      let j = wordBack(e.buf, e.cur)
+      e.buf = e.buf.substr(0, j - 1) & e.buf.substr(e.cur)
+      e.cur = j
+    of "c":
+      e.buf = ""
+      e.cur = 0
+      e.hi = history.len
+    of "d":
+      if e.buf.len == 0:
+        e.done = true
+        e.ok = false
+      else: e.buf = e.buf.substr(0, e.cur - 1) & e.buf.substr(nextEnd(e.buf, e.cur))
+    of "r":
+      e.searching = true
+      e.query = ""
+      e.found = -1
+    else: discard
+  else: discard
+
+proc editView*(e: LineEdit; history: seq[string]; room: int): (string, int) =
+  ## what the line shows in `room` columns, and the cursor's column in it: a window over a
+  ## long line that keeps the cursor in sight; "(search: Q) LINE" while searching
+  if e.searching:
+    let head = "(search: " & e.query & ") "
+    let v = head & (if e.found >= 0: history[e.found] else: "")
+    return (truncate(v, max(1, room)), min(room, displayWidth(head)))
+  let before = displayWidth(e.buf.substr(0, e.cur - 1))
+  var startB = 0
+  if before >= room:
+    let st = runeStarts(e.buf)
+    var k = 0
+    while k < st.len and st[k] < e.cur and displayWidth(e.buf.substr(st[k], e.cur - 1)) >= room: inc k
+    startB = (if k < st.len: st[k] else: e.cur)
+  let shown = truncate(e.buf.substr(startB), room, "")
+  return (shown, displayWidth(e.buf.substr(startB, e.cur - 1)))
+
+proc editLine*(prompt: string; history: var seq[string]; words: seq[string] = @[];
+               promptW: int = -1; fd: int = 0): EditResult =
+  ## read a line from the terminal with editing: ← → Home End (C-a C-e, C-← C-→ by words)
+  ## move; Backspace, Delete, C-u (to the start), C-k (to the end), C-w (a word back) delete;
+  ## ↑ ↓ walk `history` (the line is added to it); C-r searches it backwards; Tab completes
+  ## from `words`; C-c drops the line; C-d on an empty line ends the input; Enter takes it.
+  ## Not a terminal (or raw mode refused): a plain line read. `promptW`: the prompt's columns
+  ## when it has escapes `displayWidth` cannot see. Raw mode is always turned off again.
+  result = EditResult(ok: false, line: "")
+  if not enableRaw(fd):
+    stdout.write prompt
+    flushFile(stdout)
+    var l = ""
+    if readLine(stdin, l):
+      result.ok = true
+      result.line = l
+    return
+  let pw = (if promptW >= 0: promptW else: displayWidth(prompt))
+  var e = newLineEdit(history.len)
+  try:
+    while true:
+      let (tw, th) = liveSize(80, 24)
+      discard th
+      let (shown, cc) = e.editView(history, max(4, tw - pw - 1))
+      stdout.write "\r" & prompt & shown & ClearToEnd & "\r" & cursorRight(pw + cc)
+      flushFile(stdout)
+      let ks = readKeys(-1, fd)
+      if ks.len == 0 and keyEof:
+        stdout.write "\n"
+        flushFile(stdout)
+        return
+      for k in ks:
+        if k.kind == kCtrl and k.ch == "c" and not e.searching:
+          stdout.write "\r" & prompt & e.buf & "^C" & ClearToEnd & "\n"
+        if k.kind == kCtrl and k.ch == "l": stdout.write ClearScreen & moveTo(0, 0)
+        e.feed(k, history, words)
+        if e.listed.len > 0:
+          var l = "\n"
+          for x in e.listed: l.add x & "  "
+          stdout.write l & "\n"
+          e.listed = @[]
+        if e.done:
+          if e.ok: stdout.write "\r" & prompt & e.buf & ClearToEnd & "\n"
+          else: stdout.write "\n"
+          flushFile(stdout)
+          result.ok = e.ok
+          result.line = e.buf
+          return
+  finally:
+    disableRaw()
+
+# ---------------------------------------------------------------- history kept in a file
+
+proc loadHistory*(path: string; most: int = 500): seq[string] =
+  ## the last `most` lines of a history file (one entry a line), oldest first; none when the
+  ## file is missing. The caller chooses the file: the library names no place of its own.
+  result = @[]
+  if path.len == 0: return
+  var text = ""
+  try: text = readFile(path)
+  except: return
+  for l in text.split('\n'):
+    if l.strip().len > 0: result.add l
+  if result.len > most: result = result[result.len - most .. result.len - 1]
+
+proc saveHistory*(path: string; history: seq[string]; most: int = 500) =
+  ## the last `most` entries written to the file (a line each; lines with a newline left out)
+  if path.len == 0: return
+  var text = ""
+  let start = max(0, history.len - most)
+  for k in start ..< history.len:
+    if history[k].find('\n') < 0:
+      text.add history[k]
+      text.add '\n'
+  try: writeFile(path, text)
+  except: discard

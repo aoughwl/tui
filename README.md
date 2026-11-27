@@ -43,6 +43,29 @@ a line of text                                                   ⟶ :help
 | `withHint(content, hint, width, right = true, gap = 2)` | the content with the hint at the right edge (or `gap` spaces after it); when both do not fit in `width`, the hint goes on its own line |
 | `sgr(code)`, `Reset` | an SGR escape (`sgr(2)` dim, `sgr(1)` bold, `sgr(36)` cyan) and the reset |
 
+### Full-screen and interactive
+
+| proc | what |
+|---|---|
+| `styled(s, style)`, `span(text, style)`, `render(spans)`, `spanWidth(spans)` | text in a style; styled spans joined |
+| `wrapIndent(s, w, indent)` | wrap with a hanging indent (the lines after the first start `indent` in) |
+| `ioctlSize()`, `terminalHeight()`, `liveSize()` | the terminal's columns and rows (`liveSize` is asked each frame, so a resize is seen without a signal handler) |
+| `enableRaw(fd = 0)`, `disableRaw()`, `rawMode()` | raw mode by termios: keys one at a time, no echo, Ctrl-C / Ctrl-Z as keys; `disableRaw` puts back exactly what was there |
+| `AltScreenOn/Off`, `HideCursor`, `ShowCursor`, `ClearScreen`, `ClearLine`, `ClearToEnd`, `moveTo(col, row)`, `cursorLeft/Right(n)` | escapes for the screen and the cursor |
+| `decodeKey(s, i)`, `decodeKeys(s)` | bytes to `Key`s: arrows, Home/End, PgUp/PgDn, Delete, Insert, F1-F12, Tab, S-Tab, Enter, Backspace, Esc, Ctrl-letters, Alt-keys, xterm modifiers (C-→), UTF-8 characters |
+| `readKeys(ms = -1, fd = 0)`, `waitInput(fd, ms)`, `readBytes(fd)`, `keyEof` | the keys typed within `ms` (a lone Esc waits 40 ms for the rest of a sequence) |
+| `keyName(k)`, `keysFromNames("→ → End q")` | keys as short names, and back (for scripted runs and tests) |
+| `newCanvas(w, h)`, `put(c, x, y, s, maxW, style)`, `fill`, `rowText`, `lines`, `plainLines` | a grid of styled cells; `put` keeps a string's own escapes and wide characters |
+| `newScreen()`, `frame(screen, canvas)` | the escapes that turn the terminal into the canvas, writing only the rows that changed |
+| `rect`, `splitRows(r, sizes)`, `splitCols(r, sizes)`, `shrink(r)` | layout: fixed sizes and equal shares (0) |
+| `paneOpts(title, border)`, `pane(c, r, lines, opts)`, `drawFrame(c, r, opts)`, `paneLines` | a bordered pane: title, footer, scrolling with "↑ N" / "↓ N more" in its edge, wrapping with the indent kept |
+| `progressBar(w, pos, total, marks, done, todo, ascii)`, `barCol(w, pos, total)` | a bar with a knob and ticks at marks |
+| `spinner(n, ascii)` | frame n of a spinner (braille, or `\| / - \`) |
+| `editLine(prompt, history, words)`, `newLineEdit`, `feed(edit, key, history, words)`, `editView` | a line editor: ← → Home End (C-a C-e, C-← C-→ by words), Backspace Delete C-u C-k C-w, ↑ ↓ through the history as a shell does (past the newest: the line being typed), C-r search, Tab completion from `words`, C-c drops the line, C-d on an empty line ends; a plain `readLine` when not a terminal. `feed` drives it without a terminal |
+| `loadHistory(path, most)`, `saveHistory(path, history, most)` | the history in a file the caller names |
+
+`BoxOpts` also has `dashed` (┄ ┆ edges, `:` in ASCII) and `footer` (text in the bottom edge).
+
 Styles are passed in as escape strings. The library never decides by itself whether
 colour is wanted: pass `""` for no style (for example when `NO_COLOR` is set or the output
 is not a terminal).
@@ -61,7 +84,10 @@ tests/run.sh
 
 builds `tests/ttui.aowl` in a scratch copy under `$TMPDIR` and runs it (each check prints
 `ok` or `FAIL`, and two controls that must fail show the checks can fail), then checks
-`terminalWidth` inside a pseudo-terminal of 91 columns (`script`) and `isTty` on a pipe.
+`terminalWidth` inside a pseudo-terminal of 91 columns (`script`) and `isTty` on a pipe; and,
+in a pseudo-terminal with keys typed at it, raw mode (keys decoded, C-c a key, `stty -g` the
+same before and after) and the line editor (moves, ↑ ↑ ↓ history like a shell, the line being
+typed kept, Tab, C-d, the history file across two runs).
 
 ## Licence
 

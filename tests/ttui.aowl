@@ -69,6 +69,8 @@ check("wrap style closed inside a line is not carried", joinL(wrap("\e[1mab\e[0m
 check("wrap wide", joinL(wrap("日本 語語語", 5)), "日本\n語語\n語")
 for l in wrap("one two three four five six seven", 9): checkB("wrap fits 9: " & l, displayWidth(l) <= 9)
 
+check("wrapIndent", joinL(wrapIndent(":a  one two three four", 12, 4)), ":a  one two\n    three\n    four")
+
 # ---- terminal
 setE("COLUMNS", "123")
 checkI("terminalWidth from COLUMNS", terminalWidth(), 123)
@@ -116,6 +118,18 @@ o.padding = 2
 o.title = "x"
 check("box title wider than text", box(@["a"], o)[0], "╭─ x ─╮")
 
+o.padding = 1
+o.title = "t"
+o.dashed = true
+o.footer = "f"
+o.maxWidth = 40
+check("box dashed with a footer", joinL(box(@["abcdefgh"], o)), "╭┄ t ┄┄┄┄┄┄╮\n┆ abcdefgh ┆\n╰┄┄┄┄┄┄ f ┄╯")
+o.ascii = true
+check("box dashed ascii", box(@["ab"], o)[1], ": ab  :")
+o.ascii = false
+o.dashed = false
+o.footer = ""
+
 # ---- hints
 let h = hintText(":why 2")
 check("hint text", h, "⟶ :why 2")
@@ -127,6 +141,156 @@ check("hint after", joinL(withHint("abc", h, 20, false)), "abc  " & h)
 check("hint drops to its own line", joinL(withHint("abcdefghijklmnop", h, 20)), "abcdefghijklmnop\n" & spaces(12) & h)
 check("hint after, own line, indented", joinL(withHint("  abcdefghijklmnop", h, 20, false)), "  abcdefghijklmnop\n    " & h)
 check("hint empty", joinL(withHint("abc", "", 20)), "abc")
+
+# ---- styled spans
+check("styled", styled("x", sgr(1)), "\e[1mx\e[0m")
+check("styled no style", styled("x", ""), "x")
+check("spans render", render(@[span("a", sgr(32)), span(" b")]), "\e[32ma\e[0m b")
+checkI("spans width", spanWidth(@[span("日"), span("ab", sgr(1))]), 4)
+
+# ---- keys
+proc names(ks: seq[Key]): string =
+  result = ""
+  for k, x in ks:
+    if k > 0: result.add " "
+    result.add keyName(x)
+check("keys arrows", names(decodeKeys("\e[A\e[B\e[C\e[D")), "↑ ↓ → ←")
+check("keys SS3 and tilde", names(decodeKeys("\eOH\eOF\e[1~\e[4~\e[3~\e[5~\e[6~\e[2~")), "Home End Home End Delete PgUp PgDn Insert")
+check("keys modifiers", names(decodeKeys("\e[1;5C\e[1;3D\e[1;2A")), "C-→ M-← ↑")
+checkB("keys shift", decodeKeys("\e[1;2A")[0].shift)
+check("keys controls", names(decodeKeys("\x03\x01\r\t\x7f\x08")), "C-c C-a Enter Tab Backspace Backspace")
+check("keys esc alone, alt, backtab", names(decodeKeys("\e[Z\ex\e")), "S-Tab M-x Esc")
+check("keys utf-8 and space", names(decodeKeys("é日 q")), "é 日 Space q")
+check("keys F", names(decodeKeys("\eOP\e[15~\e[24~")), "F1 F5 F12")
+check("keys unknown sequence skipped", names(decodeKeys("\e[99za")), "? a")
+check("keys from names", names(keysFromNames("→ ← Right Home End PgDn Space q C-c Esc Tab Enter")),
+      "→ ← → Home End PgDn Space q C-c Esc Tab Enter")
+check("keys from names: unknown words typed", names(keysFromNames("ab")), "a b")
+
+# ---- the cursor and the screen
+check("moveTo", moveTo(4, 2), "\e[3;5H")
+check("cursorLeft 0", cursorLeft(0), "")
+check("cursorRight", cursorRight(3), "\e[3C")
+
+# ---- canvas
+var cv = newCanvas(8, 3)
+checkI("canvas put returns columns", cv.put(1, 0, "ab日"), 4)
+discard cv.put(0, 1, "\e[1mbo\e[0mld")
+discard cv.put(6, 2, "xyz")
+check("canvas plain", joinL(cv.plainLines()), " ab日\nbold\n      xy")
+check("canvas styles", cv.rowText(1), "\e[1mbo\e[0mld    ")
+discard cv.put(0, 2, "日", 1)
+check("canvas: a wide char that does not fit is left out", cv.plainLines()[2], "      xy")
+check("canvas style under", (block:
+  var c2 = newCanvas(3, 1)
+  discard c2.put(0, 0, "a\e[1mb", -1, sgr(2))
+  c2.rowText(0)), "\e[2ma\e[0m\e[2m\e[1mb\e[0m ")
+cv.fill(rect(0, 0, 8, 1), "-")
+check("canvas fill", cv.plainLines()[0], "--------")
+
+# ---- frames: the first draws all, the same again nothing, a change only its row
+var sc = newScreen()
+var f1 = newCanvas(4, 2)
+discard f1.put(0, 0, "ab")
+let fr1 = sc.frame(f1)
+checkB("frame first clears", fr1.find(ClearScreen) >= 0 and fr1.find("ab") >= 0)
+check("frame unchanged writes nothing", sc.frame(f1), "")
+discard f1.put(0, 1, "z")
+check("frame writes the changed row only", sc.frame(f1), moveTo(0, 1) & "z   ")
+checkB("frame resize redraws", sc.frame(newCanvas(5, 2)).find(ClearScreen) >= 0)
+
+# ---- layout
+proc rs(xs: seq[Rect]): string =
+  result = ""
+  for r in xs: result.add "(" & $r.x & "," & $r.y & " " & $r.w & "x" & $r.h & ")"
+check("splitRows fixed and flexible", rs(splitRows(rect(0, 0, 10, 10), @[2, 0, 0, 1])), "(0,0 10x2)(0,2 10x4)(0,6 10x3)(0,9 10x1)")
+check("splitCols", rs(splitCols(rect(1, 1, 9, 3), @[0, 0])), "(1,1 5x3)(6,1 4x3)")
+check("splitRows too small", rs(splitRows(rect(0, 0, 4, 3), @[2, 2, 0])), "(0,0 4x2)(0,2 4x1)(0,3 4x0)")
+check("shrink", rs(@[shrink(rect(0, 0, 10, 5))]), "(1,1 8x3)")
+
+# ---- panes
+var pc = newCanvas(16, 5)
+var po = paneOpts("tt")
+po.ascii = false
+checkI("pane holds lines", pc.pane(rect(0, 0, 16, 5), @["one", "two", "three", "four"], po), 4)
+check("pane golden", joinL(pc.plainLines()), "╭─ tt ─────────╮\n│ one          │\n│ two          │\n│ three        │\n╰─── ↓ 1 more ─╯")
+po.scroll = 1
+pc = newCanvas(16, 5)
+discard pc.pane(rect(0, 0, 16, 5), @["one", "two", "three", "four"], po)
+check("pane scrolled", joinL(pc.plainLines()), "╭─ tt ─────────╮\n│ two          │\n│ three        │\n│ four         │\n╰──────── ↑ 1 ─╯")
+po.scroll = 0
+po.ascii = true
+pc = newCanvas(14, 4)
+checkI("pane wraps with the indent", pc.pane(rect(0, 0, 14, 4), @["  aa bb cc dd"], po), 2)
+check("pane ascii golden", joinL(pc.plainLines()), "+- tt -------+\n|   aa bb cc |\n|   dd       |\n+------------+")
+po.wrapLines = false
+pc = newCanvas(10, 3)
+discard pc.pane(rect(0, 0, 10, 3), @["abcdefghijk"], po)
+check("pane cuts when not wrapping", pc.plainLines()[1], "| abcde… |")
+
+# ---- progress and spinner
+check("progress ascii", progressBar(10, 3, 10, @[0, 6], "", "", true), "+==O--+---")
+check("progress unicode", progressBar(5, 4, 5), "━━━━●")
+checkI("progress width", displayWidth(progressBar(30, 7, 40, @[3, 20], sgr(1), sgr(2))), 30)
+checkI("barCol last", barCol(30, 39, 40), 29)
+checkI("barCol one step", barCol(30, 0, 1), 0)
+check("spinner", spinner(0) & spinner(11) & spinner(1, true), "⠋⠙/")
+
+# ---- the line editor, driven key by key
+var hist = @["first", ":trace 2", ":why 3"]
+var le = newLineEdit(hist.len)
+proc typeKeys(e: var LineEdit; names: string; h: var seq[string]; ws: seq[string] = @[]) =
+  for k in keysFromNames(names): e.feed(k, h, ws)
+le.typeKeys("a b ← X", hist)
+check("edit insert in the middle", le.buf, "aXb")
+checkI("edit cursor", le.cur, 2)
+le.typeKeys("Home Delete End Backspace", hist)
+check("edit home delete end backspace", le.buf, "X")
+le.typeKeys("↑", hist)
+check("edit history up", le.buf, ":why 3")
+le.typeKeys("↑ ↑ ↑", hist)
+check("edit history top", le.buf, "first")
+le.typeKeys("↓ ↓ ↓", hist)
+check("edit history back to the draft", le.buf, "X")
+le.typeKeys("C-u", hist)
+check("edit C-u", le.buf, "")
+for k in decodeKeys("one two three"): le.feed(k, hist)
+le.typeKeys("C-w", hist)
+check("edit C-w", le.buf, "one two ")
+le.typeKeys("C-a C-k", hist)
+check("edit C-k", le.buf, "")
+le.typeKeys("C-r t r", hist)
+checkB("edit C-r finds", le.searching and le.found == 1)
+let (sv, scol) = le.editView(hist, 40)
+check("edit C-r view", sv, "(search: tr) :trace 2")
+checkI("edit C-r view cursor", scol, 13)
+le.typeKeys("→", hist)
+check("edit C-r takes the line", le.buf, ":trace 2")
+le.typeKeys("C-u : w h Tab", hist, @[":why", ":what", ":held"])
+check("edit tab common prefix", le.buf, ":wh")
+checkB("edit tab lists several", le.listed.len == 2)
+le.typeKeys("y Tab", hist, @[":why", ":what", ":held"])
+check("edit tab completes", le.buf, ":why ")
+le.typeKeys("é ←", hist)
+check("edit utf-8 insert and move", le.buf, ":why é")
+checkI("edit utf-8 cursor", le.cur, 5)
+le.typeKeys("Enter", hist)
+checkB("edit enter adds to the history", le.done and le.ok and hist[hist.len - 1] == ":why é")
+var le2 = newLineEdit(0)
+var h2: seq[string] = @[]
+le2.typeKeys("C-d", h2)
+checkB("edit C-d on empty ends", le2.done and not le2.ok)
+var le3 = newLineEdit(0)
+for k in decodeKeys("abcdefghijklmnopqrstuvwxyz"): le3.feed(k, h2)
+let (v3, c3) = le3.editView(h2, 10)
+checkB("edit long line windowed: cursor in sight", displayWidth(v3) <= 10 and c3 <= 10 and v3.endsWith("z"))
+
+# ---- history in a file
+let hp = getEnv("TMPDIR", "/tmp") & "/ttui-history.txt"
+saveHistory(hp, @["one", "two", "three"], 2)
+check("history saved, the last ones", joinL(loadHistory(hp)), "two\nthree")
+check("history load most", joinL(loadHistory(hp, 1)), "three")
+checkI("history missing file", loadHistory(hp & ".none").len, 0)
 
 # ---- controls: a wrong expectation must fail, and is not counted
 let before = fails

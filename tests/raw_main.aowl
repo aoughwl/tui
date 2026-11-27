@@ -1,0 +1,21 @@
+## Raw mode in a pseudo-terminal: tests/run.sh feeds keys and checks what is printed and that
+## the terminal is as it was afterwards.
+import std/syncio
+import tui
+if not enableRaw(0):
+  stdout.write "raw no\n"
+  quit(1)
+stdout.write "raw yes\n"
+flushFile(stdout)
+var going = true
+while going:
+  let ks = readKeys(3000)
+  if ks.len == 0:
+    stdout.write "timeout\n"
+    break
+  for k in ks:
+    stdout.write "key " & keyName(k) & "\n"
+    if k.kind == kChar and k.ch == "q": going = false
+flushFile(stdout)
+disableRaw()
+stdout.write "restored " & (if rawMode(): "no" else: "yes") & "\n"

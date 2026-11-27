@@ -29,5 +29,33 @@ if command -v script >/dev/null; then
     if grep -q "tty no" <<<"$pipe"; then echo "ok    isTty no for a pipe"; else echo "FAIL  isTty for a pipe: $pipe"; fail=1; fi
   else echo "BUILD FAILED: width_main"; fail=1; fi
 fi
+# raw mode, keys and the line editor inside a pseudo-terminal: keys typed after a pause; the
+# terminal's settings (stty -g) must be the same before and after
+if command -v script >/dev/null; then
+  for m in raw_main edit_main; do
+    (cd "$W" && aowlmony build $m.aowl -o "$W/$m" 2>&1) | grep -q "✓ build" || { echo "BUILD FAILED: $m"; fail=1; }
+  done
+  got="$( (sleep 0.6; printf '\033[C\033[1;5D\003é'; sleep 0.2; printf 'q') | script -qec "stty -g > '$W/before'; '$W/raw_main'; stty -g > '$W/after'" /dev/null 2>&1 | tr -d '\r')"
+  want=$'raw yes\nkey →\nkey C-←\nkey C-c\nkey é\nkey q\nrestored yes'
+  if grep -qF "$want" <<<"$(grep -E '^(raw|key|restored)' <<<"$got")"; then echo "ok    raw mode: keys decoded in a terminal, C-c is a key"
+  else echo "FAIL  raw mode keys: $got"; fail=1; fi
+  if [ -s "$W/before" ] && cmp -s "$W/before" "$W/after"; then echo "ok    raw mode: the terminal is as it was afterwards"
+  else echo "FAIL  raw mode left the terminal changed"; fail=1; fi
+  got="$( (sleep 0.6; printf 'ab\033[Dc\r'; sleep 0.2; printf '\033[A\033[A\r'; sleep 0.2; printf ':hi\t\r'; sleep 0.2; printf '\004') | script -qec "'$W/edit_main'" /dev/null 2>&1 | tr -d '\r')"
+  if grep -q "got \[acb\]" <<<"$got" && grep -q "got \[first\]" <<<"$got" && grep -q "got \[:hints \]" <<<"$got" && grep -q "^eof" <<<"$got"; then
+    echo "ok    the line editor: moves, history, Tab, C-d in a terminal"
+  else echo "FAIL  the line editor: $got"; fail=1; fi
+  # the shell's history (first one two, from the run before): ↑ the last line; ↑ ↑ ↑ ↓ is "one"; ↓ past the newest
+  # gives back what was being typed; kept in a file across runs
+  rm -f "$W/hist"
+  (sleep 0.6; printf 'one\r'; sleep 0.2; printf 'two\r'; sleep 0.2; printf '\004') | EDIT_HISTORY="$W/hist" script -qec "'$W/edit_main'" /dev/null >/dev/null 2>&1
+  got="$( (sleep 0.6; printf '\033[A\r'; sleep 0.2; printf '\033[A\033[A\033[A\033[B\r'; sleep 0.2; printf 'dra\033[A\033[A\033[B\033[Bft\r'; sleep 0.2; printf '\004') | EDIT_HISTORY="$W/hist" script -qec "'$W/edit_main'" /dev/null 2>&1 | tr -d '\r' | grep -o 'got \[[^]]*\]' | tr '\n' ' ')"
+  if [ "$got" = "got [two] got [one] got [draft] " ] && grep -q "^draft$" "$W/hist" && grep -q "^one$" "$W/hist"; then
+    echo "ok    history: ↑ ↑ ↓ like a shell, the line being typed kept, saved across runs"
+  else echo "FAIL  history across runs: [$got]"; fail=1; fi
+  got="$(printf 'plain\n' | "$W/edit_main" 2>&1)"
+  if grep -q "got \[plain\]" <<<"$got"; then echo "ok    the line editor reads a plain line from a pipe"
+  else echo "FAIL  the line editor on a pipe: $got"; fail=1; fi
+fi
 [ $fail = 0 ] && echo "== tui: all tests passed" || echo "== tui: FAILED"
 exit $fail
