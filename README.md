@@ -57,6 +57,7 @@ a line of text                                                   ⟶ :help
 | `keyName(k)`, `keysFromNames("→ → End q")` | keys as short names, and back (for scripted runs and tests) |
 | `newCanvas(w, h)`, `put(c, x, y, s, maxW, style)`, `fill`, `rowText`, `lines`, `plainLines` | a grid of styled cells; `put` keeps a string's own escapes and wide characters |
 | `newScreen()`, `frame(screen, canvas)` | the escapes that turn the terminal into the canvas, writing only the rows that changed |
+| `newInlineView()`, `inlineFrame(view, lines, width)`, `inlineClose(view, keep)`, `cursorUp(n)` | a few rows drawn under the cursor in the normal scrollback (no alternate screen) and redrawn in place by moving back up over them; rows are cut so none wraps; closing clears them and leaves `keep` lines |
 | `rect`, `splitRows(r, sizes)`, `splitCols(r, sizes)`, `shrink(r)` | layout: fixed sizes and equal shares (0) |
 | `paneOpts(title, border)`, `pane(c, r, lines, opts)`, `drawFrame(c, r, opts)`, `paneLines` | a bordered pane: title, footer, scrolling with "↑ N" / "↓ N more" in its edge, wrapping with the indent kept |
 | `progressBar(w, pos, total, marks, done, todo, ascii)`, `barCol(w, pos, total)` | a bar with a knob and ticks at marks |

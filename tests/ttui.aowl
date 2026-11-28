@@ -285,6 +285,18 @@ for k in decodeKeys("abcdefghijklmnopqrstuvwxyz"): le3.feed(k, h2)
 let (v3, c3) = le3.editView(h2, 10)
 checkB("edit long line windowed: cursor in sight", displayWidth(v3) <= 10 and c3 <= 10 and v3.endsWith("z"))
 
+# ---- a region drawn in place in the scrollback
+var iv = newInlineView()
+check("inline first frame", inlineFrame(iv, @["one", "two"], 20), "\r\e[2Kone\r\n\e[2Ktwo")
+checkI("inline rows drawn", iv.rows, 2)
+check("inline redraw goes back up", inlineFrame(iv, @["uno", "dos", "tres"], 20),
+      "\e[1A\r\e[2Kuno\r\n\e[2Kdos\r\n\e[2Ktres")
+check("inline fewer rows: the rest cleared", inlineFrame(iv, @["x"], 20), "\e[2A\r\e[2Kx\r\n\e[2K\r\n\e[2K")
+check("inline row cut so it cannot wrap", inlineFrame(iv, @["abcdefgh"], 6), "\e[2A\r\e[J\e[2Kabcd…\r\n\e[2K\r\n\e[2K")
+check("inline styled row reset at its end", inlineFrame(iv, @["\e[1mb\e[0m"], 6), "\e[2A\r\e[2K\e[1mb\e[0m\e[0m\r\n\e[2K\r\n\e[2K")
+check("inline close leaves a line", inlineClose(iv, @["done"]), "\e[2A\r\e[Jdone\r\n")
+checkI("inline closed", iv.rows, 0)
+
 # ---- history in a file
 let hp = getEnv("TMPDIR", "/tmp") & "/ttui-history.txt"
 saveHistory(hp, @["one", "two", "three"], 2)

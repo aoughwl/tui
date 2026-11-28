@@ -923,6 +923,52 @@ proc frame*(sc: var Screen; c: Canvas): string =
       result.add r
       sc.shown[y] = r
 
+# ---------------------------------------------------------------- a region in the scrollback
+
+type
+  InlineView* = object
+    ## a few rows drawn where the cursor is, in the normal scrollback (no alternate screen), and
+    ## drawn again in place: each frame moves back up over the rows the last one drew. Only
+    ## relative moves are used (cursor up, carriage return), so it works over ssh and in any
+    ## terminal that scrolls.
+    rows*: int        ## rows drawn so far (the cursor is on the last of them)
+    w*: int           ## the width they were cut to
+
+proc newInlineView*(): InlineView = InlineView(rows: 0, w: 0)
+
+proc cursorUp*(n: int): string =
+  if n <= 0: return ""
+  result = "\e["
+  result.add $n
+  result.add 'A'
+
+proc inlineFrame*(v: var InlineView; lines: seq[string]; width: int): string =
+  ## the escapes that draw `lines` over what the view drew before: back to its first row, each
+  ## row cleared and written, cut to `width` - 1 columns so that no row wraps (a style is reset
+  ## at the end of a row). Rows the last frame had and this one has not are cleared, and stay
+  ## part of the view. When the width changed (a resize) everything under the first row is
+  ## cleared first. The cursor ends on the last row.
+  result = cursorUp(v.rows - 1) & "\r"
+  if v.rows > 0 and width != v.w: result.add "\e[J"
+  let n = max(lines.len, v.rows)
+  for i in 0 ..< n:
+    if i > 0: result.add "\r\n"
+    result.add ClearLine
+    if i < lines.len:
+      let l = truncate(lines[i], max(1, width - 1))
+      result.add l
+      if hasEsc(l): result.add Reset
+  v.rows = n
+  v.w = width
+
+proc inlineClose*(v: var InlineView; keep: seq[string] = @[]): string =
+  ## the escapes that take the view away: back to its first row, everything from there down
+  ## cleared, and `keep` written in its place, each line ended; the cursor is then at the start
+  ## of the line after them
+  result = cursorUp(v.rows - 1) & "\r\e[J"
+  for l in keep: result.add l & "\r\n"
+  v.rows = 0
+
 # ---------------------------------------------------------------- layout
 
 proc splitSizes(total: int; sizes: seq[int]): seq[int] =
