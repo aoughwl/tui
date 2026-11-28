@@ -651,6 +651,12 @@ proc decodeKey*(s: string; i: var int): Key =
       of 'H': k = key(kHome)
       of 'F': k = key(kEnd)
       of 'Z': k = key(kBackTab)
+      of 'a', 'b', 'c', 'd':
+        # rxvt: ESC O a..d are Ctrl with ↑ ↓ → ←, ESC [ a..d Shift with them
+        let ks = [kUp, kDown, kRight, kLeft]
+        k = key(ks[ord(fin) - ord('a')])
+        if c == 'O': k.ctrl = true
+        else: k.shift = true
       of 'P': k = Key(kind: kFn, n: 1)
       of 'Q': k = Key(kind: kFn, n: 2)
       of 'R': k = Key(kind: kFn, n: 3)
@@ -737,7 +743,8 @@ proc keyName*(k: Key): string =
 
 proc keysFromNames*(names: string): seq[Key] =
   ## keys written as names, separated by spaces ("→ → End q", "Right Right C-c"), the names
-  ## `keyName` gives and these: Left Right Up Down PgUp PgDn Space Enter Tab Esc; a word not
+  ## `keyName` gives and these: Left Right Up Down PgUp PgDn Space Enter Tab Esc, C-Up C-Down
+  ## C-Left C-Right (Ctrl with an arrow); a word not
   ## known is typed as its characters. For scripted runs and tests.
   result = @[]
   for w in names.splitWhitespace():
@@ -757,6 +764,10 @@ proc keysFromNames*(names: string): seq[Key] =
     of "Esc": result.add key(kEsc)
     of "Backspace": result.add key(kBackspace)
     of "Delete": result.add key(kDelete)
+    of "C-Up", "C-↑": result.add Key(kind: kUp, ctrl: true)
+    of "C-Down", "C-↓": result.add Key(kind: kDown, ctrl: true)
+    of "C-Left", "C-←": result.add Key(kind: kLeft, ctrl: true)
+    of "C-Right", "C-→": result.add Key(kind: kRight, ctrl: true)
     else:
       if w.len == 3 and w.startsWith("C-") and w[2] in {'a' .. 'z'}:
         result.add Key(kind: kCtrl, ch: w.substr(2))
@@ -1157,6 +1168,21 @@ proc commonPrefix(xs: seq[string]): string =
     result = result.substr(0, k - 1)
 
 type
+  Suggestion* = object
+    ## a way to finish the line being typed: the whole line it makes, and a few words on where
+    ## it comes from (shown for the one selected)
+    full*: string
+    why*: string
+  SuggestLevel* = object
+    ## the suggestions of one depth (how much of the line they finish), best first
+    name*: string
+    items*: seq[Suggestion]
+  SuggestSet* = object
+    levels*: seq[SuggestLevel]   ## the depths, shortest first
+    complete*: bool              ## false: a quick or cut-short answer; asked again with full
+  SuggestFn* = proc (line: string; full: bool): SuggestSet {.nimcall.}
+    ## what to suggest for `line`: with full false, quickly (each key waits for it); with full
+    ## true, when no key is waiting (it may stop early when `inputPending()`: complete false)
   EditResult* = object
     ok*: bool             ## false at the end of input (Ctrl-D on an empty line)
     line*: string
@@ -1172,10 +1198,41 @@ type
     done*: bool           ## Enter (ok) or the end of input (not ok)
     ok*: bool
     listed*: seq[string]  ## Tab with several completions: what they are (shown, then cleared)
+    levels*: seq[SuggestLevel]  ## suggestions under the line (editLine with a SuggestFn)
+    depth*: int           ## the level shown (C-← C-→)
+    rank*: int            ## the one selected in it (C-↑ C-↓); Tab takes it
+    sugFor*: string       ## the line the levels were made for
+    sugFull*: bool        ## the levels are a complete answer for it
+    sugHidden*: bool      ## Esc: hidden until the next key
 
 proc newLineEdit*(historyLen: int): LineEdit =
   LineEdit(buf: "", cur: 0, hi: historyLen, draft: "", searching: false, query: "", found: -1,
-           done: false, ok: false, listed: @[])
+           done: false, ok: false, listed: @[], levels: @[], depth: 0, rank: 0, sugFor: "",
+           sugFull: false, sugHidden: false)
+
+proc suggesting*(e: LineEdit): bool =
+  ## whether suggestions are shown: there are some for the line as it is, the cursor is at its
+  ## end, no search, no Esc
+  e.levels.len > 0 and not e.sugHidden and not e.searching and e.buf.len > 0 and
+    e.cur == e.buf.len and e.sugFor == e.buf
+
+proc selected*(e: LineEdit; s: var Suggestion): bool =
+  ## the suggestion Tab would take, if one is shown
+  if not e.suggesting or e.depth >= e.levels.len: return false
+  let items = e.levels[e.depth].items
+  if e.rank >= items.len: return false
+  s = items[e.rank]
+  return true
+
+proc setSuggestions*(e: var LineEdit; line: string; ss: SuggestSet) =
+  ## the levels for `line` (a new line: the first one selected; the depth is kept)
+  if line != e.sugFor: e.rank = 0
+  e.levels = ss.levels
+  e.sugFor = line
+  e.sugFull = ss.complete
+  if e.depth >= e.levels.len: e.depth = max(0, e.levels.len - 1)
+  let n = (if e.depth < e.levels.len: e.levels[e.depth].items.len else: 0)
+  if e.rank >= n: e.rank = max(0, n - 1)
 
 proc prevStart(s: string; cur: int): int =
   if cur <= 0: return 0
@@ -1246,6 +1303,32 @@ proc feed*(e: var LineEdit; k: Key; history: var seq[string]; words: seq[string]
       e.searching = false
       if e.found >= 0: e.setText(history[e.found])
       # and the key acts on the line found
+  # the suggestions under the line: Esc hides them until the next key; C-← C-→ the depth,
+  # C-↑ C-↓ the one selected, Tab takes it (the cursor at its end)
+  if k.kind == kEsc and not k.alt:
+    e.sugHidden = true
+    return
+  let wasHidden = e.sugHidden
+  e.sugHidden = false
+  if wasHidden and (k.kind == kTab or (k.ctrl and k.kind in {kLeft, kRight, kUp, kDown})):
+    # the key after Esc shows them again; Tab completes a word as without them
+    if k.kind != kTab: return
+  elif e.suggesting and k.ctrl and not k.alt:
+    case k.kind
+    of kLeft, kRight:
+      e.depth = (if k.kind == kLeft: max(0, e.depth - 1) else: min(e.levels.len - 1, e.depth + 1))
+      e.rank = 0
+      return
+    of kUp, kDown:
+      let n = e.levels[e.depth].items.len
+      e.rank = (if k.kind == kUp: max(0, e.rank - 1) else: max(0, min(n - 1, e.rank + 1)))
+      return
+    else: discard
+  if k.kind == kTab and not wasHidden:
+    var s = Suggestion(full: "", why: "")
+    if e.selected(s):
+      e.setText(s.full)
+      return
   case k.kind
   of kEnter: e.finish(history)
   of kChar:
@@ -1332,8 +1415,79 @@ proc editView*(e: LineEdit; history: seq[string]; room: int): (string, int) =
   let shown = truncate(e.buf.substr(startB), room, "")
   return (shown, displayWidth(e.buf.substr(startB, e.cur - 1)))
 
+proc tailFit(s: string; room: int): string =
+  ## the end of `s` that fits in `room` columns, "…" before it when cut
+  if displayWidth(s) <= room: return s
+  if room <= 1: return ""
+  let st = runeStarts(s)
+  var k = 0
+  while k < st.len and displayWidth(s.substr(st[k])) > room - 1: inc k
+  return "…" & (if k < st.len: s.substr(st[k]) else: "")
+
+proc suggestRows*(e: LineEdit; width: int; most: int = 5; color: bool = true): seq[string] =
+  ## the rows shown under the line: the suggestions of the depth chosen (at most `most`), each
+  ## the line typed (its end, when long) and what it adds dimmed; the one selected marked "›"
+  ## (and in colour); then a dim row "depth D/N NAME · R/M · WHY". None when nothing is shown.
+  ## No row is wider than `width` - 1, so none wraps.
+  result = @[]
+  if not e.suggesting: return
+  let lv = e.levels[e.depth]
+  let w = max(8, width - 1)
+  let dim = (if color: sgr(2) else: "")
+  let hi = (if color: sgr(36) else: "")
+  let bold = (if color: sgr(1) else: "")
+  let rs = (if color: Reset else: "")
+  let ascii = not utf8Terminal()
+  let mark = (if ascii: "> " else: "› ")
+  let sep = (if ascii: " - " else: " · ")
+  for i in 0 ..< min(most, lv.items.len):
+    let s = lv.items[i]
+    let rest = (if s.full.startsWith(e.buf): s.full.substr(e.buf.len) else: s.full)
+    let restC = truncate(rest, max(4, w - 2 - 8))
+    let typed = tailFit(e.buf, max(0, w - 2 - displayWidth(restC)))
+    var row = ""
+    if i == e.rank: row = bold & mark & typed & rs & hi & restC & rs
+    else: row = "  " & typed & dim & restC & rs
+    result.add truncate(row, w)
+  var ind = "depth " & $(e.depth + 1) & "/" & $e.levels.len & " " & lv.name
+  if lv.items.len == 0: ind.add sep & "none"
+  else:
+    ind.add sep & $(e.rank + 1) & "/" & $lv.items.len
+    let why = lv.items[e.rank].why
+    if why.len > 0: ind.add sep & why
+  let keys = (if ascii: "   Tab, C-Left/Right depth, C-Up/Down, Esc" else: "   Tab · C-← C-→ depth · C-↑ C-↓ · Esc")
+  if displayWidth(ind) + displayWidth(keys) <= w: ind.add keys
+  result.add dim & truncate(ind, w) & rs
+
+proc editFrame*(e: LineEdit; history: seq[string]; prompt: string; promptW, width: int;
+                most: int = 5; color: bool = true): string =
+  ## the escapes that draw the line and the suggestion rows under it over the last frame: the
+  ## cursor hidden while drawing, each row cleared, what the last frame had below cleared
+  ## (ESC[J), the cursor back on the line at its column. Only relative moves.
+  let (shown, cc) = e.editView(history, max(4, width - promptW - 1))
+  let rows = e.suggestRows(width, most, color)
+  result = HideCursor & "\r" & prompt & shown & ClearToEnd
+  for r in rows: result.add "\r\n" & r & ClearToEnd
+  result.add "\e[J"
+  result.add cursorUp(rows.len)
+  result.add "\r" & cursorRight(promptW + cc) & ShowCursor
+
+proc levelsKey(ls: seq[SuggestLevel]): string =
+  result = ""
+  for l in ls:
+    for it in l.items:
+      result.add it.full
+      result.add '\t'
+      result.add it.why
+      result.add '\n'
+    result.add '\f'
+
+proc inputPending*(fd: int = 0): bool =
+  ## a key is waiting to be read (a SuggestFn asks this to stop early)
+  waitInput(fd, 0)
+
 proc editLine*(prompt: string; history: var seq[string]; words: seq[string] = @[];
-               promptW: int = -1; fd: int = 0): EditResult =
+               promptW: int = -1; fd: int = 0; suggest: SuggestFn = nil; color: bool = true): EditResult =
   ## read a line from the terminal with editing: ← → Home End (C-a C-e, C-← C-→ by words)
   ## move; Backspace, Delete, C-u (to the start), C-k (to the end), C-w (a word back) delete;
   ## ↑ ↓ walk `history` (the line is added to it); C-r searches it backwards; Tab completes
@@ -1354,10 +1508,21 @@ proc editLine*(prompt: string; history: var seq[string]; words: seq[string] = @[
   try:
     while true:
       let (tw, th) = liveSize(80, 24)
-      discard th
-      let (shown, cc) = e.editView(history, max(4, tw - pw - 1))
-      stdout.write "\r" & prompt & shown & ClearToEnd & "\r" & cursorRight(pw + cc)
+      let most = max(1, min(5, th div 3))
+      if suggest != nil and e.buf != e.sugFor: e.setSuggestions(e.buf, suggest(e.buf, false))
+      stdout.write e.editFrame(history, prompt, pw, tw, most, color)
       flushFile(stdout)
+      # no key waiting: the full answer, drawn again when it changes. A SuggestFn whose answer is
+      # not complete yet (a key came, its time was up, or it works on it elsewhere) is asked again
+      # every 15 ms while no key waits, for at most 3 seconds a line
+      var passes = 0
+      while suggest != nil and not e.sugFull and passes < 200 and not waitInput(fd, (if passes == 0: 0 else: 15)):
+        let before = levelsKey(e.levels)
+        e.setSuggestions(e.buf, suggest(e.buf, true))
+        if passes == 0 or levelsKey(e.levels) != before:
+          stdout.write e.editFrame(history, prompt, pw, tw, most, color)
+          flushFile(stdout)
+        inc passes
       let ks = readKeys(-1, fd)
       if ks.len == 0 and keyEof:
         stdout.write "\n"
@@ -1365,17 +1530,21 @@ proc editLine*(prompt: string; history: var seq[string]; words: seq[string] = @[
         return
       for k in ks:
         if k.kind == kCtrl and k.ch == "c" and not e.searching:
-          stdout.write "\r" & prompt & e.buf & "^C" & ClearToEnd & "\n"
+          stdout.write "\r" & prompt & e.buf & "^C" & "\e[J" & "\n"
         if k.kind == kCtrl and k.ch == "l": stdout.write ClearScreen & moveTo(0, 0)
+        # keys typed ahead (or pasted) come in one read: Tab or C-arrows act on suggestions for the
+        # line as it is by then
+        if suggest != nil and (k.kind == kTab or k.ctrl) and e.buf != e.sugFor:
+          e.setSuggestions(e.buf, suggest(e.buf, false))
         e.feed(k, history, words)
         if e.listed.len > 0:
-          var l = "\n"
+          var l = "\e[J\n"
           for x in e.listed: l.add x & "  "
           stdout.write l & "\n"
           e.listed = @[]
         if e.done:
-          if e.ok: stdout.write "\r" & prompt & e.buf & ClearToEnd & "\n"
-          else: stdout.write "\n"
+          if e.ok: stdout.write "\r" & prompt & e.buf & "\e[J" & "\n"
+          else: stdout.write "\e[J\n"
           flushFile(stdout)
           result.ok = e.ok
           result.line = e.buf

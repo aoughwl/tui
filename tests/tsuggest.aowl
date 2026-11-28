@@ -1,0 +1,267 @@
+## The tests of the suggestions under the line: Ctrl with the arrows decoded (xterm and rxvt),
+## the depth and the one selected moved by them, Tab taking it, Esc hiding them, and the rows
+## drawn over a fake screen (a small terminal that knows the escapes editFrame writes): no
+## leftover rows when the list gets shorter, no row wider than the screen, the cursor back on
+## the line. The controls at the end check that the checks can fail.
+
+import std/[syncio, strutils, envvars]
+import tui
+
+var fails = 0
+var oks = 0
+
+proc check(name: string; got, want: string) =
+  if name.startsWith("control"):
+    if got != want: inc fails
+    stdout.write "      " & name & ": " & (if got == want: "passed" else: "failed") & "\n"
+    return
+  if got == want:
+    inc oks
+    stdout.write "ok    " & name & "\n"
+  else:
+    inc fails
+    stdout.write "FAIL  " & name & ": got [" & got & "] want [" & want & "]\n"
+
+proc checkB(name: string; got: bool) = check(name, (if got: "true" else: "false"), "true")
+
+proc setE(k, v: string) =
+  try: putEnv(k, v)
+  except: discard
+
+# ---- a fake screen: rows of characters, a cursor; it knows \r \n, ESC[nA ESC[nB ESC[nC ESC[nD,
+# ESC[K ESC[2K ESC[J, and skips SGR and the cursor's show/hide
+
+type
+  Fake = object
+    w, h: int
+    rows: seq[seq[string]]
+    x, y: int
+
+proc blankRow(w: int): seq[string] =
+  result = @[]
+  for c in 0 ..< w: result.add " "
+
+proc newFake(w, h: int): Fake =
+  result = Fake(w: w, h: h, rows: @[], x: 0, y: 0)
+  for r in 0 ..< h: result.rows.add blankRow(w)
+
+proc newline(f: var Fake) =
+  if f.y + 1 >= f.h:
+    var rs: seq[seq[string]] = @[]
+    for r in 1 ..< f.h: rs.add f.rows[r]
+    rs.add blankRow(f.w)
+    f.rows = rs
+  else: inc f.y
+
+proc apply(f: var Fake; s: string) =
+  var i = 0
+  while i < s.len:
+    let ch = s[i]
+    if ch == '\r':
+      f.x = 0
+      inc i
+    elif ch == '\n':
+      f.newline()
+      inc i
+    elif ch == '\e' and i + 1 < s.len and s[i + 1] == '[':
+      var j = i + 2
+      var num = ""
+      while j < s.len and (s[j] in {'0' .. '9'} or s[j] == ';' or s[j] == '?'):
+        num.add s[j]
+        inc j
+      if j >= s.len: break
+      let fin = s[j]
+      var n = 1
+      if num.len > 0 and num[0] in {'0' .. '9'}:
+        n = 0
+        for c in num:
+          if c in {'0' .. '9'}: n = n * 10 + ord(c) - ord('0')
+          else: break
+      case fin
+      of 'A': f.y = max(0, f.y - n)
+      of 'B': f.y = min(f.h - 1, f.y + n)
+      of 'C': f.x = min(f.w - 1, f.x + n)
+      of 'D': f.x = max(0, f.x - n)
+      of 'K':
+        if num == "2": f.rows[f.y] = blankRow(f.w)
+        else:
+          for c in f.x ..< f.w: f.rows[f.y][c] = " "
+      of 'J':
+        for c in f.x ..< f.w: f.rows[f.y][c] = " "
+        for r in f.y + 1 ..< f.h: f.rows[r] = blankRow(f.w)
+      else: discard     # m (SGR), h and l (the cursor shown or hidden)
+      i = j + 1
+    else:
+      var n = 1
+      discard runeAt(s, i, n)
+      if f.x < f.w:
+        f.rows[f.y][f.x] = s.substr(i, i + n - 1)
+        inc f.x
+      i += n
+
+proc rowOf(f: Fake; r: int): string =
+  result = ""
+  for c in f.rows[r]: result.add c
+  result = result.strip(leading = false)
+
+proc screen(f: Fake): string =
+  result = ""
+  var last = 0
+  for r in 0 ..< f.h:
+    if f.rowOf(r).len > 0: last = r
+  for r in 0 .. last:
+    if r > 0: result.add "|"
+    result.add f.rowOf(r)
+
+proc joinB(xs: seq[string]): string =
+  result = ""
+  for k, x in xs:
+    if k > 0: result.add "|"
+    result.add x
+
+# ---- keys
+setE("LANG", "en_US.UTF-8")
+var i = 0
+var k = decodeKey("\e[1;5A", i)
+check("C-↑ xterm", keyName(k), "C-↑")
+i = 0
+k = decodeKey("\e[1;5D", i)
+check("C-← xterm", keyName(k), "C-←")
+i = 0
+k = decodeKey("\eOa", i)
+check("C-↑ rxvt", keyName(k), "C-↑")
+i = 0
+k = decodeKey("\eOd", i)
+check("C-← rxvt", keyName(k), "C-←")
+i = 0
+k = decodeKey("\eOc", i)
+check("C-→ rxvt", keyName(k), "C-→")
+i = 0
+k = decodeKey("\e[b", i)
+check("S-↓ rxvt", (if k.kind == kDown and k.shift and not k.ctrl: "S-down" else: keyName(k)), "S-down")
+var names = ""
+for x in keysFromNames("C-Up C-Down C-Left C-Right Up"): names.add keyName(x) & " "
+check("keysFromNames C-arrows", names, "C-↑ C-↓ C-← C-→ ↑ ")
+
+# ---- the editor with suggestions
+proc typeIn(e: var LineEdit; s: string; h: var seq[string]) =
+  var i = 0
+  while i < s.len:
+    let k = decodeKey(s, i)
+    e.feed(k, h)
+
+proc lvl(name: string; xs: seq[string]): SuggestLevel =
+  result = SuggestLevel(name: name, items: @[])
+  for x in xs: result.items.add Suggestion(full: x, why: "test " & name)
+
+var hist = @["older line"]
+var e = newLineEdit(hist.len)
+e.typeIn("is tom a ", hist)
+check("typed", e.buf, "is tom a ")
+let ss = SuggestSet(complete: true, levels: @[
+  lvl("word", @["is tom a dog", "is tom a cat", "is tom a bird"]),
+  lvl("sentence", @["is tom a dog?", "is tom a cat?"])])
+e.setSuggestions(e.buf, ss)
+checkB("suggesting", e.suggesting)
+e.feed(Key(kind: kDown, ctrl: true), hist)
+check("C-↓ selects the second", $e.rank, "1")
+e.feed(Key(kind: kDown, ctrl: true), hist)
+e.feed(Key(kind: kDown, ctrl: true), hist)
+check("C-↓ stops at the last", $e.rank, "2")
+e.feed(Key(kind: kUp, ctrl: true), hist)
+check("C-↑ back one", $e.rank, "1")
+e.feed(Key(kind: kRight, ctrl: true), hist)
+check("C-→ the next depth", $e.depth & " " & $e.rank, "1 0")
+e.feed(Key(kind: kRight, ctrl: true), hist)
+check("C-→ stops at the deepest", $e.depth, "1")
+check("the line is unchanged by them", e.buf & "|" & $e.cur, "is tom a |9")
+e.feed(key(kEsc), hist)
+checkB("Esc hides", not e.suggesting)
+var sel = Suggestion(full: "", why: "")
+checkB("nothing to take while hidden", not e.selected(sel))
+e.feed(Key(kind: kRight, ctrl: true), hist)
+checkB("the next key shows them again", e.suggesting)
+e.feed(key(kTab), hist)
+check("Tab takes the selected one, the cursor at its end", e.buf & "|" & $e.cur, "is tom a dog?|13")
+checkB("the levels were for the line before", not e.suggesting)
+e.feed(key(kUp), hist)
+check("plain ↑ still walks the history", e.buf, "older line")
+e.feed(key(kDown), hist)
+check("plain ↓ back to the line", e.buf, "is tom a dog?")
+# Ctrl+← without suggestions: a word back, as before
+e.setSuggestions(e.buf, SuggestSet(complete: true, levels: @[]))
+e.feed(Key(kind: kLeft, ctrl: true), hist)
+check("C-← moves a word when nothing is suggested", $e.cur, "9")
+e.feed(key(kLeft), hist)
+check("plain ← moves the cursor", $e.cur, "8")
+# with the cursor inside the line nothing is shown
+e.setSuggestions(e.buf, ss)
+checkB("no suggestions with the cursor inside the line", not e.suggesting)
+# Enter takes the line as typed, not a suggestion
+var e2 = newLineEdit(0)
+var h2: seq[string] = @[]
+e2.typeIn("is tom", h2)
+e2.setSuggestions(e2.buf, ss)
+e2.feed(key(kEnter), h2)
+check("Enter takes the line as typed", e2.buf & " " & $e2.done, "is tom true")
+
+# ---- rows and frames on a fake screen
+var e3 = newLineEdit(0)
+var h3: seq[string] = @[]
+e3.typeIn("is tom a ", h3)
+e3.setSuggestions(e3.buf, ss)
+var rows = e3.suggestRows(90, 5, false)
+check("rows: the selected one marked, then the indicator", joinB(rows),
+      "› is tom a dog|  is tom a cat|  is tom a bird|depth 1/2 word · 1/3 · test word   Tab · C-← C-→ depth · C-↑ C-↓ · Esc")
+var f = newFake(50, 8)
+f.apply("earlier output\r\n")
+f.apply(e3.editFrame(h3, "> ", 2, 50, 5, false))
+check("frame: line and rows", f.screen(),
+      "earlier output|> is tom a|› is tom a dog|  is tom a cat|  is tom a bird|depth 1/2 word · 1/3 · test word")
+check("frame: the cursor on the line, after the text", $f.y & " " & $f.x, "1 11")
+e3.feed(Key(kind: kRight, ctrl: true), h3)
+f.apply(e3.editFrame(h3, "> ", 2, 50, 5, false))
+check("frame: a shorter list leaves no rows behind", f.screen(),
+      "earlier output|> is tom a|› is tom a dog?|  is tom a cat?|depth 2/2 sentence · 1/2 · test sentence")
+e3.feed(key(kChar, "x"), h3)
+f.apply(e3.editFrame(h3, "> ", 2, 50, 5, false))
+check("frame: no suggestions for the new line, every row cleared", f.screen(), "earlier output|> is tom a x")
+check("frame: the cursor after the x", $f.y & " " & $f.x, "1 12")
+# at the bottom of the screen the rows scroll it; the cursor still comes back to the line
+var g = newFake(30, 4)
+g.apply("a\r\nb\r\nc\r\n")
+e3.feed(key(kBackspace), h3)
+e3.setSuggestions(e3.buf, ss)
+g.apply(e3.editFrame(h3, "> ", 2, 30, 5, false))
+check("frame at the bottom: scrolled, the line kept", g.rowOf(0) & "|" & g.rowOf(1), "> is tom a|› is tom a dog?")
+check("frame at the bottom: the cursor on the line", $g.y, "0")
+# narrow: nothing wider than the screen, the typed text cut from the left
+var e4 = newLineEdit(0)
+var h4: seq[string] = @[]
+e4.typeIn("the quick brown fox jumps over", h4)
+e4.setSuggestions(e4.buf, SuggestSet(complete: true, levels: @[lvl("word", @["the quick brown fox jumps over the lazy dog"])]))
+var widest = 0
+for r in e4.suggestRows(24, 5, true): widest = max(widest, displayWidth(r))
+checkB("narrow: no row wider than the width - 1", widest <= 23)
+let r0 = e4.suggestRows(24, 5, false)[0]
+checkB("narrow: the typed text cut from the left, the completion kept", r0.startsWith("› …") and r0.find(" the lazy") > 0)
+var e5 = newLineEdit(0)
+e5.typeIn("ab", h4)
+e5.setSuggestions(e5.buf, SuggestSet(complete: true, levels: @[lvl("word", @["abc", "abd"])]))
+let cr = e5.suggestRows(40, 5, true)
+checkB("colour: the selected completion highlighted, the others dim", cr[0].find("\e[36mc") >= 0 and cr[1].find("\e[2md") >= 0)
+
+# ---- controls: each must fail
+var f2 = newFake(40, 8)
+f2.apply("> is tom a\r\nrow one\r\nrow two\e[1A\e[1A")
+f2.apply("\r> is tom a\e[K\r\nrow one\e[K")
+check("control: a shorter list without ESC[J leaves a row behind", f2.screen(), "> is tom a|row one")
+var e6 = newLineEdit(0)
+e6.typeIn("ab", h4)
+e6.feed(key(kTab), h4)
+check("control: Tab with nothing suggested takes nothing", e6.buf, "abc")
+
+if fails == 2: stdout.write "== tsuggest: " & $oks & " ok, the 2 controls failed as they must\n"
+else:
+  stdout.write "== tsuggest: FAILED (" & $fails & " failures with the controls)\n"
+  quit(1)

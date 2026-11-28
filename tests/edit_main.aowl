@@ -1,12 +1,25 @@
 ## The line editor in a pseudo-terminal: tests/run.sh types lines at it. The history is kept
-## in $EDIT_HISTORY (read at the start, written at the end).
-import std/[syncio, envvars]
+## in $EDIT_HISTORY (read at the start, written at the end). EDIT_SUGGEST=1: suggestions under
+## the line from two fixed lines (a word, or the whole line).
+import std/[syncio, envvars, strutils]
 import tui
+
+proc fakeSuggest(line: string; full: bool): SuggestSet =
+  result = SuggestSet(complete: true, levels: @[SuggestLevel(name: "word", items: @[]),
+                                                SuggestLevel(name: "line", items: @[])])
+  for c in ["hello world again", "help me"]:
+    if not c.startsWith(line) or c == line: continue
+    var j = line.len
+    while j < c.len and c[j] == ' ': inc j
+    while j < c.len and c[j] != ' ': inc j
+    result.levels[0].items.add Suggestion(full: c.substr(0, j - 1), why: "a word")
+    result.levels[1].items.add Suggestion(full: c, why: "the line")
 let hf = getEnv("EDIT_HISTORY", "")
 var hist = loadHistory(hf)
 if hist.len == 0: hist = @["first"]
 while true:
-  let r = editLine("> ", hist, @[":help", ":hints"])
+  let r = (if getEnv("EDIT_SUGGEST", "") == "1": editLine("> ", hist, @[":help", ":hints"], suggest = fakeSuggest)
+           else: editLine("> ", hist, @[":help", ":hints"]))
   if not r.ok:
     stdout.write "eof\n"
     break

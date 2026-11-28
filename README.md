@@ -62,7 +62,8 @@ a line of text                                                   ⟶ :help
 | `paneOpts(title, border)`, `pane(c, r, lines, opts)`, `drawFrame(c, r, opts)`, `paneLines` | a bordered pane: title, footer, scrolling with "↑ N" / "↓ N more" in its edge, wrapping with the indent kept |
 | `progressBar(w, pos, total, marks, done, todo, ascii)`, `barCol(w, pos, total)` | a bar with a knob and ticks at marks |
 | `spinner(n, ascii)` | frame n of a spinner (braille, or `\| / - \`) |
-| `editLine(prompt, history, words)`, `newLineEdit`, `feed(edit, key, history, words)`, `editView` | a line editor: ← → Home End (C-a C-e, C-← C-→ by words), Backspace Delete C-u C-k C-w, ↑ ↓ through the history as a shell does (past the newest: the line being typed), C-r search, Tab completion from `words`, C-c drops the line, C-d on an empty line ends; a plain `readLine` when not a terminal. `feed` drives it without a terminal |
+| `editLine(prompt, history, words)`, `newLineEdit`, `feed(edit, key, history, words)`, `editView` | a line editor: ← → Home End (C-a C-e, C-← C-→ by words; Ctrl with an arrow is decoded from xterm's ESC[1;5A..D and rxvt's ESC Oa..d), Backspace Delete C-u C-k C-w, ↑ ↓ through the history as a shell does (past the newest: the line being typed), C-r search, Tab completion from `words`, C-c drops the line, C-d on an empty line ends; a plain `readLine` when not a terminal. `feed` drives it without a terminal |
+| `editLine(..., suggest = fn, color = true)`, `SuggestFn`, `SuggestSet`, `SuggestLevel`, `Suggestion`, `setSuggestions`, `suggesting`, `selected`, `suggestRows`, `editFrame`, `inputPending` | suggestions under the line: `fn(line, full)` gives levels (depths, shortest first), each a list best first, each a whole line and a short "why". C-← C-→ choose the depth, C-↑ C-↓ the one selected, Tab takes it (the cursor at its end), Esc hides them until the next key; plain ← → ↑ ↓ and Enter are as without them (Enter takes the line as typed; C-← C-→ move by words when nothing is shown). A key waits only for `fn(line, false)`; `fn(line, true)` is asked when no key waits, and again every 15 ms while its answer says it is not complete (it may stop early on `inputPending()`). The rows are cut so none wraps, drawn with relative moves only, and cleared (ESC[J) when the list gets shorter or the line is taken |
 | `loadHistory(path, most)`, `saveHistory(path, history, most)` | the history in a file the caller names |
 
 `BoxOpts` also has `dashed` (┄ ┆ edges, `:` in ASCII) and `footer` (text in the bottom edge).
@@ -88,7 +89,11 @@ builds `tests/ttui.aowl` in a scratch copy under `$TMPDIR` and runs it (each che
 `terminalWidth` inside a pseudo-terminal of 91 columns (`script`) and `isTty` on a pipe; and,
 in a pseudo-terminal with keys typed at it, raw mode (keys decoded, C-c a key, `stty -g` the
 same before and after) and the line editor (moves, ↑ ↑ ↓ history like a shell, the line being
-typed kept, Tab, C-d, the history file across two runs).
+typed kept, Tab, C-d, the history file across two runs). `tests/tsuggest.aowl` checks the
+suggestions: Ctrl with the arrows decoded, the depth and the selection moved, Tab, Esc, and the
+frames drawn over a small fake terminal (no row left behind when the list gets shorter, none
+wider than the screen, the cursor back on the line, the bottom of the screen); in a
+pseudo-terminal, suggestions taken with Tab, C-→ C-↓ and Esc.
 
 ## Licence
 

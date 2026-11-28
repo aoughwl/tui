@@ -53,6 +53,13 @@ if command -v script >/dev/null; then
   if [ "$got" = "got [two] got [one] got [draft] " ] && grep -q "^draft$" "$W/hist" && grep -q "^one$" "$W/hist"; then
     echo "ok    history: ↑ ↑ ↓ like a shell, the line being typed kept, saved across runs"
   else echo "FAIL  history across runs: [$got]"; fail=1; fi
+  # suggestions under the line: "hel" Tab takes the first word ("hello"); C-→ the whole lines, C-↓ the
+  # second, Tab ("help me"); Esc hides them (Tab then completes as without them: nothing); Enter takes
+  # the line as typed, also after C-→ (rxvt's ESC O c)
+  got="$( (sleep 0.6; printf 'hel\t\r'; sleep 0.3; printf 'hel\033[1;5C\033[1;5B\t\r'; sleep 0.3; printf 'hel'; sleep 0.1; printf '\033'; sleep 0.2; printf '\tx\r'; sleep 0.3; printf 'he\033Oc\r'; sleep 0.2; printf '\004') | EDIT_SUGGEST=1 script -qec "'$W/edit_main'" /dev/null 2>&1 | tr -d '\r' | grep -o 'got \[[^]]*\]' | tr '\n' ' ')"
+  if [ "$got" = "got [hello] got [help me] got [helx] got [he] " ]; then
+    echo "ok    suggestions in a terminal: Tab, C-↓ C-→ (xterm), Esc, Enter as typed, C-→ (rxvt)"
+  else echo "FAIL  suggestions in a terminal: [$got]"; fail=1; fi
   got="$(printf 'plain\n' | "$W/edit_main" 2>&1)"
   if grep -q "got \[plain\]" <<<"$got"; then echo "ok    the line editor reads a plain line from a pipe"
   else echo "FAIL  the line editor on a pipe: $got"; fail=1; fi
